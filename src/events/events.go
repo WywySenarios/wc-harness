@@ -35,7 +35,64 @@ func New(mode string, out, log io.Writer) Emitter {
 	return &textEmitter{out: out, log: log}
 }
 
-type record struct {
+// Multi fans out each event to every non-nil emitter in order.
+func Multi(emitters ...Emitter) Emitter {
+	filtered := make([]Emitter, 0, len(emitters))
+	for _, emitter := range emitters {
+		if emitter != nil {
+			filtered = append(filtered, emitter)
+		}
+	}
+	return &multiEmitter{emitters: filtered}
+}
+
+type multiEmitter struct {
+	emitters []Emitter
+}
+
+func (e *multiEmitter) SessionStart(sessionID, model string) {
+	for _, emitter := range e.emitters {
+		emitter.SessionStart(sessionID, model)
+	}
+}
+
+func (e *multiEmitter) AssistantDelta(text string) {
+	for _, emitter := range e.emitters {
+		emitter.AssistantDelta(text)
+	}
+}
+
+func (e *multiEmitter) AssistantMessage(text string) {
+	for _, emitter := range e.emitters {
+		emitter.AssistantMessage(text)
+	}
+}
+
+func (e *multiEmitter) ToolCall(id, name, args string) {
+	for _, emitter := range e.emitters {
+		emitter.ToolCall(id, name, args)
+	}
+}
+
+func (e *multiEmitter) ToolResult(id, name string, exit int, durationMS int64, output string, truncated bool) {
+	for _, emitter := range e.emitters {
+		emitter.ToolResult(id, name, exit, durationMS, output, truncated)
+	}
+}
+
+func (e *multiEmitter) Error(message string) {
+	for _, emitter := range e.emitters {
+		emitter.Error(message)
+	}
+}
+
+func (e *multiEmitter) SessionEnd(ok bool) {
+	for _, emitter := range e.emitters {
+		emitter.SessionEnd(ok)
+	}
+}
+
+type Record struct {
 	Type       string `json:"type"`
 	SessionID  string `json:"session_id,omitempty"`
 	Model      string `json:"model,omitempty"`
@@ -56,7 +113,7 @@ type jsonEmitter struct {
 	enc *json.Encoder
 }
 
-func (e *jsonEmitter) emit(value record) {
+func (e *jsonEmitter) emit(value Record) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	// Best effort: the event stream has no error channel, so a write failure
@@ -65,29 +122,29 @@ func (e *jsonEmitter) emit(value record) {
 }
 
 func (e *jsonEmitter) SessionStart(sessionID, model string) {
-	e.emit(record{Type: "session_start", SessionID: sessionID, Model: model})
+	e.emit(Record{Type: "session_start", SessionID: sessionID, Model: model})
 }
 
 func (e *jsonEmitter) AssistantDelta(text string) {
 	if text == "" {
 		return
 	}
-	e.emit(record{Type: "assistant_delta", Text: text})
+	e.emit(Record{Type: "assistant_delta", Text: text})
 }
 
 func (e *jsonEmitter) AssistantMessage(text string) {
 	if text == "" {
 		return
 	}
-	e.emit(record{Type: "assistant_message", Text: text})
+	e.emit(Record{Type: "assistant_message", Text: text})
 }
 
 func (e *jsonEmitter) ToolCall(id, name, args string) {
-	e.emit(record{Type: "tool_call", ID: id, Name: name, Args: args})
+	e.emit(Record{Type: "tool_call", ID: id, Name: name, Args: args})
 }
 
 func (e *jsonEmitter) ToolResult(id, name string, exit int, durationMS int64, output string, truncated bool) {
-	e.emit(record{
+	e.emit(Record{
 		Type:       "tool_result",
 		ID:         id,
 		Name:       name,
@@ -99,11 +156,11 @@ func (e *jsonEmitter) ToolResult(id, name string, exit int, durationMS int64, ou
 }
 
 func (e *jsonEmitter) Error(message string) {
-	e.emit(record{Type: "error", Message: message})
+	e.emit(Record{Type: "error", Message: message})
 }
 
 func (e *jsonEmitter) SessionEnd(ok bool) {
-	e.emit(record{Type: "session_end", OK: &ok})
+	e.emit(Record{Type: "session_end", OK: &ok})
 }
 
 type textEmitter struct {

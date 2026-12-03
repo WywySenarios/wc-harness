@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/WywySenarios/wc-fuse-client/client"
 	"github.com/WywySenarios/wc-harness/src/agent"
 	"github.com/WywySenarios/wc-harness/src/config"
 	"github.com/WywySenarios/wc-harness/src/events"
 	"github.com/WywySenarios/wc-harness/src/llm"
+	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/tools"
 )
 
@@ -80,35 +82,63 @@ func run() int {
 		}
 	}
 
-	emitter := events.New(*eventsMode, os.Stdout, os.Stderr)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	console := events.New(*eventsMode, os.Stdout, os.Stderr)
+
+	cfg, err := config.Load(*envPath)
+	if err != nil {
+		console.Error(err.Error())
+		console.SessionEnd(false)
+		return 1
+	}
+
+	st, err := store.Open(ctx, store.Config{
+		Host:     cfg.DatabaseHost,
+		Port:     cfg.DatabasePort,
+		Database: cfg.DatabaseName,
+		User:     cfg.DatabaseUser,
+		Password: cfg.DatabasePassword,
+	})
+	if err != nil {
+		// @TODO remove: POC fail-closed; target is graceful degradation.
+		console.Error(err.Error())
+		console.SessionEnd(false)
+		return 1
+	}
+	defer st.Close()
+
+	if err := st.StartSession(ctx, session); err != nil {
+		// @TODO remove: POC fail-closed; target is graceful degradation.
+		console.Error(err.Error())
+		console.SessionEnd(false)
+		return 1
+	}
+
+	dbEmitter := store.NewEmitter(context.WithoutCancel(ctx), st, session)
+	emitter := events.Multi(console, dbEmitter)
+	emitter.SessionStart(session, cfg.Model)
 
 	absWorkspace, err := filepath.Abs(workspace)
 	if err != nil {
-		emitter.Error(fmt.Sprintf("resolve workspace: %v", err))
-		emitter.SessionEnd(false)
-		return 1
+		return fail(emitter, st, session, 1, fmt.Errorf("resolve workspace: %w", err))
 	}
 
 	promptData, err := os.ReadFile(filepath.Join(absWorkspace, "PROMPT.md"))
 	if err != nil {
-		emitter.Error(fmt.Sprintf("read PROMPT.md: %v", err))
-		emitter.SessionEnd(false)
-		return 1
+		return fail(emitter, st, session, 1, fmt.Errorf("read PROMPT.md: %w", err))
 	}
 	prompt := strings.TrimSpace(string(promptData))
 	if prompt == "" {
-		emitter.Error("PROMPT.md is empty")
-		emitter.SessionEnd(false)
-		return 1
+		return fail(emitter, st, session, 1, errors.New("PROMPT.md is empty"))
 	}
 
 	if *fuseSocket != "" {
 		fuse := client.New(*fuseSocket, nil)
 		mountPoint, err := fuse.Mount(session, *fuseProject)
 		if err != nil {
-			emitter.Error(fmt.Sprintf("mount workspace: %v", err))
-			emitter.SessionEnd(false)
-			return 1
+			return fail(emitter, st, session, 1, fmt.Errorf("mount workspace: %w", err))
 		}
 		defer func() {
 			if err := fuse.Unmount(*fuseProject); err != nil {
@@ -119,23 +149,10 @@ func run() int {
 		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, *fuseProject, session)
 	}
 
-	cfg, err := config.Load(*envPath)
-	if err != nil {
-		emitter.Error(err.Error())
-		emitter.SessionEnd(false)
-		return 1
-	}
-	emitter.SessionStart(session, cfg.Model)
-
 	registry, err := tools.Load(*toolsDir)
 	if err != nil {
-		emitter.Error(err.Error())
-		emitter.SessionEnd(false)
-		return 1
+		return fail(emitter, st, session, 1, err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	stderr("==> model=%s workspace=%s tools=%d\n", cfg.Model, absWorkspace, registry.Len())
 
@@ -155,14 +172,41 @@ func run() int {
 	}
 	if err := runner.Run(ctx, prompt); err != nil {
 		if errors.Is(err, context.Canceled) {
-			emitter.Error("interrupted")
-			emitter.SessionEnd(false)
-			return 130
+			return fail(emitter, st, session, 130, errors.New("interrupted"))
 		}
-		emitter.Error(err.Error())
-		emitter.SessionEnd(false)
+		return fail(emitter, st, session, 1, err)
+	}
+
+	emitter.SessionEnd(true)
+	if err := dbEmitter.Err(); err != nil {
+		// @TODO remove: POC fail-closed; target is log-and-continue.
+		stderr("wc-harness: persist events: %v\n", err)
+		_ = finishSession(st, session, "failed")
 		return 1
 	}
-	emitter.SessionEnd(true)
+	if err := finishSession(st, session, "completed"); err != nil {
+		stderr("wc-harness: finish session: %v\n", err)
+		return 1
+	}
 	return 0
+}
+
+// fail reports the error, emits the terminal event, and marks the session failed.
+func fail(emitter events.Emitter, st *store.Store, session string, code int, err error) int {
+	emitter.Error(err.Error())
+	emitter.SessionEnd(false)
+	if finishErr := finishSession(st, session, "failed"); finishErr != nil {
+		stderr("wc-harness: finish session: %v\n", finishErr)
+	}
+	return code
+}
+
+// finishSession uses a fresh timeout so shutdown is not blocked by the run context.
+func finishSession(st *store.Store, session, status string) error {
+	if st == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return st.FinishSession(ctx, session, status)
 }

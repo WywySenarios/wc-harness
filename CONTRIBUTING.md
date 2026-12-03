@@ -14,5 +14,5 @@ scripts/tests/shell_parse
 ## Repo-specific Conventions
 
 - Module path is `github.com/WywySenarios/wc-harness`.
-- Keep it on the standard library.
+- Keep it on the standard library, except `github.com/jackc/pgx/v5` for Postgres.
 - Never commit with `--no-verify`.

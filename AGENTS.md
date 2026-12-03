@@ -17,4 +17,4 @@ the command to commit themselves.
 ## Conventions
 
 - Module path is `github.com/WywySenarios/wc-harness`.
-- Standard library only.
+- Standard library only, except `github.com/jackc/pgx/v5` for Postgres.

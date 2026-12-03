@@ -8,22 +8,40 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
 type Config struct {
-	BaseURL         string
-	Model           string
-	APIKey          string
-	ReasoningEffort string
+	BaseURL          string
+	Model            string
+	APIKey           string
+	ReasoningEffort  string
+	DatabaseHost     string
+	DatabasePort     uint16
+	DatabaseName     string
+	DatabaseUser     string
+	DatabasePassword string
 }
 
-var requiredKeys = []string{"WC_LLM_BASE_URL", "WC_LLM_MODEL", "WC_LLM_API_KEY"}
+// @TODO remove: POC fail-closed; target is graceful degradation. A database
+// outage must not kill an in-flight run.
+var requiredKeys = []string{
+	"WC_LLM_BASE_URL",
+	"WC_LLM_MODEL",
+	"WC_LLM_API_KEY",
+	"DATABASE_HOST",
+	"DATABASE_PORT",
+	"DATABASE_NAME",
+	"DATABASE_APP_USERNAME",
+	"DATABASE_APP_PASSWORD",
+}
 
 var (
-	ErrMissingKeys    = errors.New("missing required key(s)")
-	ErrInvalidBaseURL = errors.New("WC_LLM_BASE_URL must be an absolute http(s) URL")
-	ErrInvalidDotenv  = errors.New("invalid dotenv")
+	ErrMissingKeys         = errors.New("missing required key(s)")
+	ErrInvalidBaseURL      = errors.New("WC_LLM_BASE_URL must be an absolute http(s) URL")
+	ErrInvalidDatabasePort = errors.New("DATABASE_PORT must be an integer between 1 and 65535")
+	ErrInvalidDotenv       = errors.New("invalid dotenv")
 )
 
 // Load the configuration.
@@ -61,11 +79,21 @@ func Load(path string) (Config, error) {
 		return Config{}, ErrInvalidBaseURL
 	}
 
+	port, err := strconv.Atoi(get("DATABASE_PORT"))
+	if err != nil || port < 1 || port > 65535 {
+		return Config{}, ErrInvalidDatabasePort
+	}
+
 	return Config{
-		BaseURL:         baseURL,
-		Model:           get("WC_LLM_MODEL"),
-		APIKey:          get("WC_LLM_API_KEY"),
-		ReasoningEffort: get("WC_LLM_REASONING_EFFORT"),
+		BaseURL:          baseURL,
+		Model:            get("WC_LLM_MODEL"),
+		APIKey:           get("WC_LLM_API_KEY"),
+		ReasoningEffort:  get("WC_LLM_REASONING_EFFORT"),
+		DatabaseHost:     get("DATABASE_HOST"),
+		DatabasePort:     uint16(port),
+		DatabaseName:     get("DATABASE_NAME"),
+		DatabaseUser:     get("DATABASE_APP_USERNAME"),
+		DatabasePassword: get("DATABASE_APP_PASSWORD"),
 	}, nil
 }
 
