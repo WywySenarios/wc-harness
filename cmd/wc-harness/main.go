@@ -109,11 +109,16 @@ func run() int {
 	}
 	defer st.Close()
 
-	if err := st.StartSession(ctx, session); err != nil {
+	claimed, err := st.ClaimSession(ctx, session)
+	if err != nil {
 		// @TODO remove: POC fail-closed; target is graceful degradation.
 		console.Error(err.Error())
 		console.SessionEnd(false)
 		return 1
+	}
+	if !claimed {
+		stderr("session %s is not pending.\n", session)
+		return 0
 	}
 
 	dbEmitter := store.NewEmitter(context.WithoutCancel(ctx), st, session)
@@ -141,7 +146,7 @@ func run() int {
 			return fail(emitter, st, session, 1, fmt.Errorf("mount workspace: %w", err))
 		}
 		defer func() {
-			if err := fuse.Unmount(*fuseProject); err != nil {
+			if err := fuse.Unmount(session, *fuseProject); err != nil {
 				stderr("wc-harness: unmount workspace: %v\n", err)
 			}
 		}()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -57,17 +58,36 @@ func (s *Store) Close() {
 	}
 }
 
-// StartSession inserts the session row, or marks a reused id running again.
-func (s *Store) StartSession(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO sessions (id, status) VALUES ($1, 'running')
-		 ON CONFLICT (id) DO UPDATE SET status = 'running', finished_at = NULL`,
+// ClaimSession atomically moves a pending session to running.
+// It returns:
+// * true when this caller claimed the session
+// * false when the id exists but is not pending
+// * an error when the id does not exist.
+func (s *Store) ClaimSession(ctx context.Context, id string) (bool, error) {
+	var claimed string
+	err := s.pool.QueryRow(ctx,
+		`UPDATE sessions SET status = 'running'
+		 WHERE id = $1 AND status = 'pending'
+		 RETURNING id`,
 		id,
-	)
-	if err != nil {
-		return fmt.Errorf("start session: %w", err)
+	).Scan(&claimed)
+	if err == nil {
+		return true, nil
 	}
-	return nil
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("claim session: %w", err)
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM sessions WHERE id = $1)`,
+		id,
+	).Scan(&exists); err != nil {
+		return false, fmt.Errorf("check session: %w", err)
+	}
+	if !exists {
+		return false, fmt.Errorf("session %q not found", id)
+	}
+	return false, nil
 }
 
 // AppendEvent inserts one event payload.

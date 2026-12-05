@@ -77,11 +77,19 @@ func testDB(t *testing.T) (*store.Store, *pgxpool.Pool, string, context.Context)
 	return st, pool, id, ctx
 }
 
+// @TODO claim tests: pending -> running true, second claim false, completed/failed false, missing id error.
 func TestStoreSessionLifecycle(t *testing.T) {
 	st, pool, id, ctx := testDB(t)
 
-	if err := st.StartSession(ctx, id); err != nil {
-		t.Fatalf("StartSession: %v", err)
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	claimed, err := st.ClaimSession(ctx, id)
+	if err != nil {
+		t.Fatalf("ClaimSession: %v", err)
+	}
+	if !claimed {
+		t.Fatal("ClaimSession = false, want true")
 	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM sessions WHERE id = $1`, id).Scan(&status); err != nil {
@@ -148,8 +156,13 @@ func TestStoreSessionLifecycle(t *testing.T) {
 func TestEmitterPersistsRecords(t *testing.T) {
 	st, pool, id, ctx := testDB(t)
 
-	if err := st.StartSession(ctx, id); err != nil {
-		t.Fatalf("StartSession: %v", err)
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if claimed, err := st.ClaimSession(ctx, id); err != nil {
+		t.Fatalf("ClaimSession: %v", err)
+	} else if !claimed {
+		t.Fatal("ClaimSession = false, want true")
 	}
 	emitter := store.NewEmitter(context.WithoutCancel(ctx), st, id)
 	emitter.SessionStart(id, "ex-model")
