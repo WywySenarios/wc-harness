@@ -1,4 +1,4 @@
-// Command wc-harness runs one task from <workspace>/PROMPT.md through an
+// Command wc-harness claims sessions from Postgres and runs each one through an
 // OpenAI-compatible model and the tools staged in a wc-tools tree.
 package main
 
@@ -7,10 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,6 +24,20 @@ import (
 	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/tools"
 )
+
+// sessionOptions is the state shared by every session a worker runs.
+type sessionOptions struct {
+	workspace   string
+	promptPath  string
+	maxTurns    int
+	fuseSocket  string
+	fuseProject string
+	cfg         config.Config
+	registry    *tools.Registry
+	store       *store.Store
+	console     events.Emitter
+	workerID    string
+}
 
 func main() {
 	os.Exit(run())
@@ -40,11 +56,12 @@ func run() int {
 	maxTurns := flag.Int("max-turns", 10, "maximum model turns before aborting")
 	fuseSocket := flag.String("fuse-socket", "", "wc-fuse control socket; enables a FUSE workspace when set")
 	fuseProject := flag.String("fuse-project", "", "host project root to mount through wc-fuse")
-	sessionID := flag.String("session", "", "session id reported to wc-fuse (default: hostname)")
+	sessionID := flag.String("session", "", "run exactly this session and exit; empty starts the worker loop")
+	promptPath := flag.String("prompt", "", "prompt file (default: <workspace>/PROMPT.md)")
 	eventsMode := flag.String("events", "text", "event output: text or jsonl")
 	flag.Usage = func() {
 		stderr("usage: %s [flags] [workspace]\n\n", filepath.Base(os.Args[0]))
-		stderr("Runs the task in <workspace>/PROMPT.md. The workspace defaults to the current directory.\n")
+		stderr("Runs sessions from Postgres against the workspace. The workspace defaults to the current directory.\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -70,20 +87,11 @@ func run() int {
 		stderr("wc-harness: -events must be text or jsonl\n")
 		return 2
 	}
-
-	session := *sessionID
-	if session == "" {
-		hostname, err := os.Hostname()
-		if err == nil {
-			session = hostname
-		}
-		if session == "" {
-			session = "wc-harness"
-		}
+	if *promptPath == "" {
+		*promptPath = filepath.Join(workspace, "PROMPT.md")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	oneShot := *sessionID != ""
 
 	console := events.New(*eventsMode, os.Stdout, os.Stderr)
 
@@ -93,8 +101,51 @@ func run() int {
 		console.TurnEnd("failed")
 		return 1
 	}
+	registry, err := tools.Load(*toolsDir)
+	if err != nil {
+		console.Error(err.Error())
+		console.TurnEnd("failed")
+		return 1
+	}
 
-	st, err := store.Open(ctx, store.Config{
+	worker := workerID()
+
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	defer cancelRoot()
+
+	stopCh := make(chan struct{})
+	var runMu sync.Mutex
+	cancelRun := func() {}
+	setRunCancel := func(cancel context.CancelFunc) {
+		runMu.Lock()
+		cancelRun = cancel
+		runMu.Unlock()
+	}
+	cancelCurrent := func() {
+		runMu.Lock()
+		cancelRun()
+		runMu.Unlock()
+	}
+
+	// The first signal drains: stop claiming and let the in-flight session finish.
+	// The second signal cancels it. One-shot mode cancels immediately.
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		<-sigCh
+		close(stopCh)
+		if oneShot {
+			cancelRoot()
+			cancelCurrent()
+			return
+		}
+		<-sigCh
+		cancelRoot()
+		cancelCurrent()
+	}()
+
+	st, err := store.Open(rootCtx, store.Config{
 		Host:     cfg.DatabaseHost,
 		Port:     cfg.DatabasePort,
 		Database: cfg.DatabaseName,
@@ -109,68 +160,159 @@ func run() int {
 	}
 	defer st.Close()
 
-	claimed, err := st.ClaimSession(ctx, session, cfg.Model)
-	if err != nil {
-		// @TODO remove: POC fail-closed; target is graceful degradation.
-		console.Error(err.Error())
-		console.TurnEnd("failed")
-		return 1
-	}
-	if !claimed {
-		stderr("session %s is not pending.\n", session)
-		return 0
-	}
-
-	dbEmitter := store.NewEmitter(context.WithoutCancel(ctx), st, session)
-	emitter := events.Multi(console, dbEmitter)
-	emitter.SessionStart(session, cfg.Model)
-
-	absWorkspace, err := filepath.Abs(workspace)
-	if err != nil {
-		return fail(emitter, st, session, 1, "failed", fmt.Errorf("resolve workspace: %w", err))
+	opts := sessionOptions{
+		workspace:   workspace,
+		promptPath:  *promptPath,
+		maxTurns:    *maxTurns,
+		fuseSocket:  *fuseSocket,
+		fuseProject: *fuseProject,
+		cfg:         cfg,
+		registry:    registry,
+		store:       st,
+		console:     console,
+		workerID:    worker,
 	}
 
-	promptData, err := os.ReadFile(filepath.Join(absWorkspace, "PROMPT.md"))
+	if oneShot {
+		claimed, err := st.ClaimSession(rootCtx, *sessionID, cfg.Model, worker)
+		if err != nil {
+			// @TODO remove: POC fail-closed; target is graceful degradation.
+			console.Error(err.Error())
+			console.TurnEnd("failed")
+			return 1
+		}
+		if !claimed {
+			stderr("session %s is not pending.\n", *sessionID)
+			return 0
+		}
+		ctx, cancel := context.WithCancel(rootCtx)
+		defer cancel()
+		setRunCancel(cancel)
+		return runSession(ctx, cancel, *sessionID, opts)
+	}
+
+	return workerLoop(rootCtx, stopCh, st.ListenWake(rootCtx), opts, setRunCancel)
+}
+
+// workerLoop claims sessions until the pod is asked to stop.
+func workerLoop(ctx context.Context, stopCh <-chan struct{}, wake <-chan struct{}, opts sessionOptions, register func(context.CancelFunc)) int {
+	delay := time.Second
+	for {
+		select {
+		case <-stopCh:
+			return 0
+		case <-ctx.Done():
+			return 0
+		default:
+		}
+
+		if err := opts.store.ReapExpired(ctx); err != nil {
+			opts.console.Error(err.Error())
+		}
+		id, ok, err := opts.store.ClaimNext(ctx, opts.workerID, opts.cfg.Model)
+		if err != nil {
+			opts.console.Error(err.Error())
+			ok = false
+		}
+		if ok {
+			runCtx, cancel := context.WithCancel(ctx)
+			register(cancel)
+			code := runSession(runCtx, cancel, id, opts)
+			cancel()
+			register(func() {})
+			if code != 0 {
+				stderr("wc-harness: session %s exited with %d\n", id, code)
+			}
+			delay = time.Second
+			continue
+		}
+
+		wait := delay + time.Duration(rand.Int64N(int64(time.Second)))
+		if wait > 5*time.Second {
+			wait = 5 * time.Second
+		}
+		timer := time.NewTimer(wait)
+		woken := false
+		select {
+		case <-stopCh:
+			timer.Stop()
+			return 0
+		case <-ctx.Done():
+			timer.Stop()
+			return 0
+		case <-wake:
+			woken = true
+		case <-timer.C:
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		if woken {
+			delay = time.Second
+		} else if delay < 5*time.Second {
+			delay *= 2
+			if delay > 5*time.Second {
+				delay = 5 * time.Second
+			}
+		}
+	}
+}
+
+// runSession runs one already-claimed session. cancel is the run's cancel
+// function; the heartbeat calls it when another worker reclaims the lease.
+func runSession(ctx context.Context, cancel context.CancelFunc, session string, o sessionOptions) int {
+	dbEmitter := store.NewEmitter(context.WithoutCancel(ctx), o.store, session)
+	emitter := events.Multi(o.console, dbEmitter)
+	emitter.SessionStart(session, o.cfg.Model)
+
+	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
+	defer stopHeartbeat()
+	go heartbeat(heartbeatCtx, o.store, session, o.workerID, cancel)
+
+	absWorkspace, err := filepath.Abs(o.workspace)
 	if err != nil {
-		return fail(emitter, st, session, 1, "failed", fmt.Errorf("read PROMPT.md: %w", err))
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("resolve workspace: %w", err))
+	}
+
+	promptData, err := os.ReadFile(o.promptPath)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read prompt: %w", err))
 	}
 	prompt := strings.TrimSpace(string(promptData))
 	if prompt == "" {
-		return fail(emitter, st, session, 1, "failed", errors.New("PROMPT.md is empty"))
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("prompt %s is empty", o.promptPath))
 	}
 
-	if *fuseSocket != "" {
-		fuse := client.New(*fuseSocket, nil)
-		mountPoint, err := fuse.Mount(session, *fuseProject)
+	if o.fuseSocket != "" {
+		fuse := client.New(o.fuseSocket, nil)
+		mountPoint, err := fuse.Mount(session, o.fuseProject)
 		if err != nil {
-			return fail(emitter, st, session, 1, "failed", fmt.Errorf("mount workspace: %w", err))
+			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("mount workspace: %w", err))
 		}
 		defer func() {
-			if err := fuse.Unmount(session, *fuseProject); err != nil {
+			if err := fuse.Unmount(session, o.fuseProject); err != nil {
 				stderr("wc-harness: unmount workspace: %v\n", err)
 			}
 		}()
 		absWorkspace = mountPoint
-		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, *fuseProject, session)
+		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, o.fuseProject, session)
 	}
 
-	registry, err := tools.Load(*toolsDir)
-	if err != nil {
-		return fail(emitter, st, session, 1, "failed", err)
-	}
-
-	stderr("==> model=%s workspace=%s tools=%d\n", cfg.Model, absWorkspace, registry.Len())
+	stderr("==> session=%s model=%s workspace=%s tools=%d\n", session, o.cfg.Model, absWorkspace, o.registry.Len())
 
 	runner := &agent.Agent{
 		Client: &llm.Client{
-			BaseURL:         cfg.BaseURL,
-			APIKey:          cfg.APIKey,
-			Model:           cfg.Model,
-			ReasoningEffort: cfg.ReasoningEffort,
+			BaseURL:         o.cfg.BaseURL,
+			APIKey:          o.cfg.APIKey,
+			Model:           o.cfg.Model,
+			ReasoningEffort: o.cfg.ReasoningEffort,
 		},
-		Tools:     registry,
+		Tools:     o.registry,
 		Workspace: absWorkspace,
-		MaxTurns:  *maxTurns,
+		MaxTurns:  o.maxTurns,
 		Out:       os.Stdout,
 		Log:       os.Stderr,
 		Events:    emitter,
@@ -186,39 +328,93 @@ func run() int {
 		case errors.As(err, &maxTurns):
 			reason = "max_turns"
 		}
-		return fail(emitter, st, session, code, reason, err)
+		return fail(emitter, o.store, session, o.workerID, reason, code, err)
 	}
 
 	emitter.TurnEnd("answer")
 	if err := dbEmitter.Err(); err != nil {
 		// @TODO remove: POC fail-closed; target is log-and-continue.
 		stderr("wc-harness: persist events: %v\n", err)
-		_ = finishTurn(st, session, "failed")
+		_ = finishTurn(o.store, session, o.workerID, "failed")
 		return 1
 	}
-	if err := finishTurn(st, session, "answer"); err != nil {
+	if err := finishTurn(o.store, session, o.workerID, "answer"); err != nil {
 		stderr("wc-harness: finish turn: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
+// heartbeat extends the lease every 30s (lease: 90s).
+func heartbeat(ctx context.Context, st *store.Store, session, worker string, cancel context.CancelFunc) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ok, err := st.Heartbeat(ctx, session, worker)
+			if err != nil {
+				stderr("wc-harness: heartbeat %s: %v\n", session, err)
+				continue
+			}
+			if !ok {
+				stderr("wc-harness: lost lease on %s\n", session)
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+// workerID resolves the pod identity. Session identity always comes from the DB.
+func workerID() string {
+	id := os.Getenv("POD_NAME")
+	if id == "" {
+		id, _ = os.Hostname()
+	}
+	return sanitizeWorkerID(id)
+}
+
+// sanitizeWorkerID matches sessions_worker_id_check: lowercase DNS-like label.
+func sanitizeWorkerID(id string) string {
+	id = strings.ToLower(id)
+	var b strings.Builder
+	for _, r := range id {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	id = strings.Trim(b.String(), "-")
+	if len(id) > 63 {
+		id = strings.TrimRight(id[:63], "-")
+	}
+	if id == "" {
+		return "wc-harness"
+	}
+	return id
+}
+
 // fail reports the error, emits the terminal event, and rolls the session up.
-func fail(emitter events.Emitter, st *store.Store, session string, code int, reason string, err error) int {
+func fail(emitter events.Emitter, st *store.Store, session, worker, reason string, code int, err error) int {
 	emitter.Error(err.Error())
 	emitter.TurnEnd(reason)
-	if finishErr := finishTurn(st, session, reason); finishErr != nil {
+	if finishErr := finishTurn(st, session, worker, reason); finishErr != nil {
 		stderr("wc-harness: finish turn: %v\n", finishErr)
 	}
 	return code
 }
 
 // finishTurn uses a fresh timeout so shutdown is not blocked by the run context.
-func finishTurn(st *store.Store, session, reason string) error {
+func finishTurn(st *store.Store, session, worker, reason string) error {
 	if st == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return st.FinishTurn(ctx, session, reason)
+	return st.FinishTurn(ctx, session, worker, reason)
 }

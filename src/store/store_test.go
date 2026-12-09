@@ -35,11 +35,13 @@ func testConfig(t *testing.T) store.Config {
 	}
 }
 
+// testDB returns a store, a raw pool, and a unique id prefix. Every row the
+// test creates must start with the prefix so cleanup stays local.
 func testDB(t *testing.T) (*store.Store, *pgxpool.Pool, string, context.Context) {
 	t.Helper()
 	cfg := testConfig(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
 	st, err := store.Open(ctx, cfg)
@@ -63,34 +65,38 @@ func testDB(t *testing.T) (*store.Store, *pgxpool.Pool, string, context.Context)
 		t.Fatalf("pool: %v", err)
 	}
 
-	id := fmt.Sprintf("ex-store-%d", time.Now().UnixNano())
+	prefix := fmt.Sprintf("ex-store-%d", time.Now().UnixNano())
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if _, err := pool.Exec(cleanup, `DELETE FROM sessions WHERE id = $1`, id); err != nil {
-			t.Errorf("cleanup %s: %v", id, err)
+		if _, err := pool.Exec(cleanup, `DELETE FROM sessions WHERE id LIKE $1`, prefix+"%"); err != nil {
+			t.Errorf("cleanup %s*: %v", prefix, err)
 		}
 		pool.Close()
 		st.Close()
 	})
-	return st, pool, id, ctx
+	return st, pool, prefix, ctx
 }
 
 func TestStoreSessionLifecycle(t *testing.T) {
-	st, pool, id, ctx := testDB(t)
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-life"
 
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	claimed, err := st.ClaimSession(ctx, id, "ex-model")
+	claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a")
 	if err != nil {
 		t.Fatalf("ClaimSession: %v", err)
 	}
 	if !claimed {
 		t.Fatal("ClaimSession = false, want true")
 	}
-	var status, model string
-	if err := pool.QueryRow(ctx, `SELECT status, model FROM sessions WHERE id = $1`, id).Scan(&status, &model); err != nil {
+	var status, model, worker string
+	var leaseSet bool
+	if err := pool.QueryRow(ctx,
+		`SELECT status, model, worker_id, lease_expires_at IS NOT NULL FROM sessions WHERE id = $1`, id,
+	).Scan(&status, &model, &worker, &leaseSet); err != nil {
 		t.Fatalf("read session: %v", err)
 	}
 	if status != "active" {
@@ -98,6 +104,9 @@ func TestStoreSessionLifecycle(t *testing.T) {
 	}
 	if model != "ex-model" {
 		t.Errorf("model = %q, want ex-model", model)
+	}
+	if worker != "worker-a" || !leaseSet {
+		t.Errorf("worker/lease = %q/%v, want worker-a/true", worker, leaseSet)
 	}
 
 	for seq, text := range []string{"ex-he", "ex-llo"} {
@@ -127,18 +136,20 @@ func TestStoreSessionLifecycle(t *testing.T) {
 		t.Errorf("seqs = %v, want [0 1]", seqs)
 	}
 
-	if err := st.FinishTurn(ctx, id, "answer"); err != nil {
+	if err := st.FinishTurn(ctx, id, "worker-a", "answer"); err != nil {
 		t.Fatalf("FinishTurn: %v", err)
 	}
 	var turnStatus, reason string
-	var inactive bool
+	var inactive, leaseCleared bool
 	if err := pool.QueryRow(ctx,
-		`SELECT status, inactivity_reason, inactive_since IS NOT NULL FROM sessions WHERE id = $1`, id,
-	).Scan(&turnStatus, &reason, &inactive); err != nil {
+		`SELECT status, inactivity_reason, inactive_since IS NOT NULL,
+		        worker_id IS NULL AND lease_expires_at IS NULL
+		   FROM sessions WHERE id = $1`, id,
+	).Scan(&turnStatus, &reason, &inactive, &leaseCleared); err != nil {
 		t.Fatalf("read turn state: %v", err)
 	}
-	if turnStatus != "idle" || reason != "answer" || !inactive {
-		t.Errorf("turn state = %q/%q/%v, want idle/answer/true", turnStatus, reason, inactive)
+	if turnStatus != "idle" || reason != "answer" || !inactive || !leaseCleared {
+		t.Errorf("turn state = %q/%q/%v/%v, want idle/answer/true/true", turnStatus, reason, inactive, leaseCleared)
 	}
 
 	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, id); err != nil {
@@ -154,12 +165,13 @@ func TestStoreSessionLifecycle(t *testing.T) {
 }
 
 func TestEmitterPersistsRecords(t *testing.T) {
-	st, pool, id, ctx := testDB(t)
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-emit"
 
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if claimed, err := st.ClaimSession(ctx, id, "ex-model"); err != nil {
+	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil {
 		t.Fatalf("ClaimSession: %v", err)
 	} else if !claimed {
 		t.Fatal("ClaimSession = false, want true")
@@ -204,5 +216,178 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	}
 	if events[1].typ != "turn_end" || events[1].reason == nil || *events[1].reason != "answer" {
 		t.Errorf("event 1 = %+v, want turn_end answer", events[1])
+	}
+}
+
+func TestClaimNextOrdersAndSkipsLocked(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	first := prefix + "-first"
+	second := prefix + "-second"
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status, created_at) VALUES
+		     ($1, 'pending', '1970-01-01T00:00:00Z'),
+		     ($2, 'pending', '1970-01-02T00:00:00Z')`,
+		first, second,
+	); err != nil {
+		t.Fatalf("seed sessions: %v", err)
+	}
+
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT id FROM sessions WHERE id = $1 FOR UPDATE`, first); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("lock first: %v", err)
+	}
+
+	id, ok, err := st.ClaimNext(ctx, "worker-a", "ex-model")
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if !ok || id != second {
+		_ = tx.Rollback(ctx)
+		t.Fatalf("ClaimNext = %q/%v, want %q/true (locked row skipped)", id, ok, second)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	id, ok, err = st.ClaimNext(ctx, "worker-a", "ex-model")
+	if err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	}
+	if !ok || id != first {
+		t.Fatalf("ClaimNext = %q/%v, want %q/true", id, ok, first)
+	}
+
+	if _, ok, err := st.ClaimNext(ctx, "worker-a", "ex-model"); err != nil {
+		t.Fatalf("ClaimNext: %v", err)
+	} else if ok {
+		t.Fatal("ClaimNext found a row, want empty queue")
+	}
+}
+
+func TestHeartbeatDetectsLostLease(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-heart"
+
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
+		t.Fatalf("ClaimSession = %v/%v, want true", claimed, err)
+	}
+
+	ok, err := st.Heartbeat(ctx, id, "worker-a")
+	if err != nil || !ok {
+		t.Fatalf("Heartbeat = %v/%v, want true", ok, err)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET worker_id = 'worker-b' WHERE id = $1`, id); err != nil {
+		t.Fatalf("steal lease: %v", err)
+	}
+	if ok, err := st.Heartbeat(ctx, id, "worker-a"); err != nil || ok {
+		t.Fatalf("Heartbeat after loss = %v/%v, want false", ok, err)
+	}
+}
+
+func TestReapExpiredRequeuesThenFails(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-reap"
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status, created_at) VALUES ($1, 'pending', '1970-01-01T00:00:00Z')`, id,
+	); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	for attempt := 1; attempt <= 3; attempt++ {
+		got, claimed, err := st.ClaimNext(ctx, "worker-a", "ex-model")
+		if err != nil {
+			t.Fatalf("attempt %d ClaimNext: %v", attempt, err)
+		}
+		if !claimed || got != id {
+			t.Fatalf("attempt %d ClaimNext = %q/%v, want %q/true", attempt, got, claimed, id)
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE sessions SET lease_expires_at = now() - interval '1 second' WHERE id = $1`, id,
+		); err != nil {
+			t.Fatalf("expire lease: %v", err)
+		}
+		if err := st.ReapExpired(ctx); err != nil {
+			t.Fatalf("attempt %d ReapExpired: %v", attempt, err)
+		}
+
+		var status string
+		var attempts int
+		if err := pool.QueryRow(ctx,
+			`SELECT status, attempts FROM sessions WHERE id = $1`, id,
+		).Scan(&status, &attempts); err != nil {
+			t.Fatalf("read session: %v", err)
+		}
+		if attempts != attempt {
+			t.Fatalf("attempts = %d, want %d", attempts, attempt)
+		}
+		want := "pending"
+		if attempt == 3 {
+			want = "failure"
+		}
+		if status != want {
+			t.Fatalf("attempt %d status = %q, want %q", attempt, status, want)
+		}
+	}
+
+	var reason string
+	var cleared bool
+	if err := pool.QueryRow(ctx,
+		`SELECT inactivity_reason, worker_id IS NULL AND lease_expires_at IS NULL
+		   FROM sessions WHERE id = $1`, id,
+	).Scan(&reason, &cleared); err != nil {
+		t.Fatalf("read final state: %v", err)
+	}
+	if reason != "interrupted" || !cleared {
+		t.Errorf("final state = %q/%v, want interrupted/true", reason, cleared)
+	}
+}
+
+func TestListenWakeNotifiesAndCoalesces(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	wakeCtx, stopListening := context.WithCancel(ctx)
+	defer stopListening()
+
+	wake := st.ListenWake(wakeCtx)
+	// ListenWake connects asynchronously; give the LISTEN time to register.
+	time.Sleep(300 * time.Millisecond)
+
+	id := prefix + "-wake"
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	select {
+	case <-wake:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no wake after inserting a pending session")
+	}
+
+	// The channel holds at most one hint; duplicates are dropped.
+	for range 3 {
+		if _, err := pool.Exec(ctx, `NOTIFY wc_wake`); err != nil {
+			t.Fatalf("notify: %v", err)
+		}
+	}
+	select {
+	case <-wake:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no wake after NOTIFY")
+	}
+	select {
+	case <-wake:
+		t.Fatal("received a second coalesced wake, want at most one")
+	case <-time.After(300 * time.Millisecond):
 	}
 }

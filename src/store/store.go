@@ -25,7 +25,9 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects to Postgres and verifies the connection.
+// Open connects to Postgres and verifies the connection. Transient failures are
+// retried with exponential backoff until ctx is cancelled, so a worker does not
+// crash-loop while the database starts.
 func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.Host == "" || cfg.Port == 0 || cfg.Database == "" || cfg.User == "" || cfg.Password == "" {
 		// @TODO remove: POC fail-closed; target is graceful degradation.
@@ -41,15 +43,30 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	poolConfig.ConnConfig.User = cfg.User
 	poolConfig.ConnConfig.Password = cfg.Password
 
-	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
-	if err != nil {
-		return nil, fmt.Errorf("open postgres: %w", err)
+	delay := time.Second
+	for {
+		pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+		if err == nil {
+			if err = pool.Ping(ctx); err == nil {
+				return &Store{pool: pool}, nil
+			}
+			pool.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("open postgres: %w", err)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("open postgres: %w", err)
+		case <-timer.C:
+		}
+		delay *= 2
+		if delay > 30*time.Second {
+			delay = 30 * time.Second
+		}
 	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ping postgres: %w", err)
-	}
-	return &Store{pool: pool}, nil
 }
 
 // Close releases the pool.
@@ -59,22 +76,25 @@ func (s *Store) Close() {
 	}
 }
 
-// ClaimSession atomically marks a pending session as active.
+// ClaimSession atomically marks one named pending session as active.
 // It returns:
 // * true when this caller claimed the session
 // * false when the id exists but is not pending
 // * an error when the id does not exist.
-func (s *Store) ClaimSession(ctx context.Context, id, model string) (bool, error) {
+func (s *Store) ClaimSession(ctx context.Context, id, model, workerID string) (bool, error) {
 	var claimed string
 	err := s.pool.QueryRow(ctx,
 		`UPDATE sessions
 		    SET status = 'active',
-		        model = COALESCE(NULLIF($2, ''), model),
+		        model = COALESCE(NULLIF($3, ''), model),
+		        worker_id = $2,
+		        lease_expires_at = now() + interval '90 seconds',
+		        attempts = attempts + 1,
 		        inactive_since = NULL,
 		        inactivity_reason = NULL
 		  WHERE id = $1 AND status = 'pending'
 		 RETURNING id`,
-		id, model,
+		id, workerID, model,
 	).Scan(&claimed)
 	if err == nil {
 		return true, nil
@@ -93,6 +113,120 @@ func (s *Store) ClaimSession(ctx context.Context, id, model string) (bool, error
 		return false, fmt.Errorf("session %q not found", id)
 	}
 	return false, nil
+}
+
+// ClaimNext claims the oldest pending session, or reports that the queue is empty.
+// FOR UPDATE SKIP LOCKED lets concurrent workers take distinct rows.
+func (s *Store) ClaimNext(ctx context.Context, workerID, model string) (string, bool, error) {
+	var id string
+	err := s.pool.QueryRow(ctx,
+		`UPDATE sessions
+		    SET status = 'active',
+		        model = COALESCE(NULLIF($2, ''), model),
+		        worker_id = $1,
+		        lease_expires_at = now() + interval '90 seconds',
+		        attempts = attempts + 1,
+		        inactive_since = NULL,
+		        inactivity_reason = NULL
+		  WHERE id = (
+		        SELECT id FROM sessions
+		         WHERE status = 'pending'
+		         ORDER BY created_at
+		         LIMIT 1
+		         FOR UPDATE SKIP LOCKED)
+		 RETURNING id`,
+		workerID, model,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("claim next session: %w", err)
+	}
+	return id, true, nil
+}
+
+// Heartbeat extends the lease.
+// It returns false when this worker no longer owns the session, which means another worker has reclaimed it.
+func (s *Store) Heartbeat(ctx context.Context, id, workerID string) (bool, error) {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE sessions
+		    SET lease_expires_at = now() + interval '90 seconds'
+		  WHERE id = $1 AND worker_id = $2 AND status = 'active'`,
+		id, workerID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("heartbeat: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// ReapExpired returns expired active sessions to the queue.
+// A session that has already been claimed three times becomes a failure/interrupted row.
+func (s *Store) ReapExpired(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx,
+		`WITH expired AS (
+		     SELECT id, attempts FROM sessions
+		      WHERE status = 'active' AND lease_expires_at < now()
+		      FOR UPDATE SKIP LOCKED)
+		 UPDATE sessions s
+		    SET status = CASE WHEN e.attempts >= 3 THEN 'failure' ELSE 'pending' END,
+		        worker_id = NULL,
+		        lease_expires_at = NULL,
+		        inactive_since = CASE WHEN e.attempts >= 3 THEN now() ELSE NULL END,
+		        inactivity_reason = CASE WHEN e.attempts >= 3 THEN 'interrupted' ELSE NULL END
+		   FROM expired e
+		  WHERE s.id = e.id`,
+	)
+	if err != nil {
+		return fmt.Errorf("reap expired sessions: %w", err)
+	}
+	return nil
+}
+
+// ListenWake returns a capacity-one hint channel fed by LISTEN wc_wake. It
+// reconnects with backoff; the caller's poll loop is the correctness path.
+func (s *Store) ListenWake(ctx context.Context) <-chan struct{} {
+	wake := make(chan struct{}, 1)
+	go func() {
+		defer close(wake)
+		backoff := time.Second
+		for ctx.Err() == nil {
+			conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig.Copy())
+			if err == nil {
+				if _, err = conn.Exec(ctx, "LISTEN wc_wake"); err == nil {
+					backoff = time.Second
+					for {
+						if _, err = conn.WaitForNotification(ctx); err != nil {
+							break
+						}
+						select {
+						case wake <- struct{}{}:
+						default:
+						}
+					}
+				}
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = conn.Close(closeCtx)
+				closeCancel()
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+		}
+	}()
+	return wake
 }
 
 // Event is one typed event to append. Only the fields for Type are used.
@@ -180,14 +314,17 @@ func (s *Store) RecordToolInput(ctx context.Context, callEventID int64, tool, ar
 }
 
 // FinishTurn rolls the session row up from the turn_end reason.
-func (s *Store) FinishTurn(ctx context.Context, id, reason string) error {
+// The worker_id must match because our current pod may be considered a zombie by the database.
+func (s *Store) FinishTurn(ctx context.Context, id, workerID, reason string) error {
 	_, err := s.pool.Exec(ctx,
 		`UPDATE sessions
-		    SET status = CASE WHEN $2 = 'answer' THEN 'idle' ELSE 'failure' END,
+		    SET status = CASE WHEN $3 = 'answer' THEN 'idle' ELSE 'failure' END,
 		        inactive_since = now(),
-		        inactivity_reason = $2
-		  WHERE id = $1`,
-		id, reason,
+		        inactivity_reason = $3,
+		        worker_id = NULL,
+		        lease_expires_at = NULL
+		  WHERE id = $1 AND worker_id = $2`,
+		id, workerID, reason,
 	)
 	if err != nil {
 		return fmt.Errorf("finish turn: %w", err)
