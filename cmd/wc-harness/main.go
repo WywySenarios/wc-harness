@@ -90,7 +90,7 @@ func run() int {
 	cfg, err := config.Load(*envPath)
 	if err != nil {
 		console.Error(err.Error())
-		console.SessionEnd(false)
+		console.TurnEnd("failed")
 		return 1
 	}
 
@@ -104,16 +104,16 @@ func run() int {
 	if err != nil {
 		// @TODO remove: POC fail-closed; target is graceful degradation.
 		console.Error(err.Error())
-		console.SessionEnd(false)
+		console.TurnEnd("failed")
 		return 1
 	}
 	defer st.Close()
 
-	claimed, err := st.ClaimSession(ctx, session)
+	claimed, err := st.ClaimSession(ctx, session, cfg.Model)
 	if err != nil {
 		// @TODO remove: POC fail-closed; target is graceful degradation.
 		console.Error(err.Error())
-		console.SessionEnd(false)
+		console.TurnEnd("failed")
 		return 1
 	}
 	if !claimed {
@@ -127,23 +127,23 @@ func run() int {
 
 	absWorkspace, err := filepath.Abs(workspace)
 	if err != nil {
-		return fail(emitter, st, session, 1, fmt.Errorf("resolve workspace: %w", err))
+		return fail(emitter, st, session, 1, "failed", fmt.Errorf("resolve workspace: %w", err))
 	}
 
 	promptData, err := os.ReadFile(filepath.Join(absWorkspace, "PROMPT.md"))
 	if err != nil {
-		return fail(emitter, st, session, 1, fmt.Errorf("read PROMPT.md: %w", err))
+		return fail(emitter, st, session, 1, "failed", fmt.Errorf("read PROMPT.md: %w", err))
 	}
 	prompt := strings.TrimSpace(string(promptData))
 	if prompt == "" {
-		return fail(emitter, st, session, 1, errors.New("PROMPT.md is empty"))
+		return fail(emitter, st, session, 1, "failed", errors.New("PROMPT.md is empty"))
 	}
 
 	if *fuseSocket != "" {
 		fuse := client.New(*fuseSocket, nil)
 		mountPoint, err := fuse.Mount(session, *fuseProject)
 		if err != nil {
-			return fail(emitter, st, session, 1, fmt.Errorf("mount workspace: %w", err))
+			return fail(emitter, st, session, 1, "failed", fmt.Errorf("mount workspace: %w", err))
 		}
 		defer func() {
 			if err := fuse.Unmount(session, *fuseProject); err != nil {
@@ -156,7 +156,7 @@ func run() int {
 
 	registry, err := tools.Load(*toolsDir)
 	if err != nil {
-		return fail(emitter, st, session, 1, err)
+		return fail(emitter, st, session, 1, "failed", err)
 	}
 
 	stderr("==> model=%s workspace=%s tools=%d\n", cfg.Model, absWorkspace, registry.Len())
@@ -176,42 +176,49 @@ func run() int {
 		Events:    emitter,
 	}
 	if err := runner.Run(ctx, prompt); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return fail(emitter, st, session, 130, errors.New("interrupted"))
+		reason := "failed"
+		code := 1
+		var maxTurns *agent.MaxTurnsError
+		switch {
+		case errors.Is(err, context.Canceled):
+			reason = "interrupted"
+			code = 130
+		case errors.As(err, &maxTurns):
+			reason = "max_turns"
 		}
-		return fail(emitter, st, session, 1, err)
+		return fail(emitter, st, session, code, reason, err)
 	}
 
-	emitter.SessionEnd(true)
+	emitter.TurnEnd("answer")
 	if err := dbEmitter.Err(); err != nil {
 		// @TODO remove: POC fail-closed; target is log-and-continue.
 		stderr("wc-harness: persist events: %v\n", err)
-		_ = finishSession(st, session, "failed")
+		_ = finishTurn(st, session, "failed")
 		return 1
 	}
-	if err := finishSession(st, session, "completed"); err != nil {
-		stderr("wc-harness: finish session: %v\n", err)
+	if err := finishTurn(st, session, "answer"); err != nil {
+		stderr("wc-harness: finish turn: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-// fail reports the error, emits the terminal event, and marks the session failed.
-func fail(emitter events.Emitter, st *store.Store, session string, code int, err error) int {
+// fail reports the error, emits the terminal event, and rolls the session up.
+func fail(emitter events.Emitter, st *store.Store, session string, code int, reason string, err error) int {
 	emitter.Error(err.Error())
-	emitter.SessionEnd(false)
-	if finishErr := finishSession(st, session, "failed"); finishErr != nil {
-		stderr("wc-harness: finish session: %v\n", finishErr)
+	emitter.TurnEnd(reason)
+	if finishErr := finishTurn(st, session, reason); finishErr != nil {
+		stderr("wc-harness: finish turn: %v\n", finishErr)
 	}
 	return code
 }
 
-// finishSession uses a fresh timeout so shutdown is not blocked by the run context.
-func finishSession(st *store.Store, session, status string) error {
+// finishTurn uses a fresh timeout so shutdown is not blocked by the run context.
+func finishTurn(st *store.Store, session, reason string) error {
 	if st == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return st.FinishSession(ctx, session, status)
+	return st.FinishTurn(ctx, session, reason)
 }

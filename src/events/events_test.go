@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/WywySenarios/wc-harness/src/events"
 )
@@ -24,7 +25,7 @@ type jsonRecord struct {
 	Output     string `json:"output"`
 	Truncated  bool   `json:"truncated"`
 	Message    string `json:"message"`
-	OK         *bool  `json:"ok"`
+	Reason     string `json:"reason"`
 }
 
 func decodeRecord(t *testing.T, line string) jsonRecord {
@@ -116,7 +117,7 @@ func TestJSONLToolResult(t *testing.T) {
 		exitCode = 0
 	)
 	var out bytes.Buffer
-	events.New("jsonl", &out, io.Discard).ToolResult(callID, name, exitCode, 12, output, false)
+	events.New("jsonl", &out, io.Discard).ToolResult(callID, name, time.Now(), exitCode, 12, output, false)
 
 	record := decodeRecord(t, out.String())
 	if record.Type != "tool_result" {
@@ -156,20 +157,17 @@ func TestJSONLError(t *testing.T) {
 	}
 }
 
-func TestJSONLSessionEnd(t *testing.T) {
-	const ok = false
+func TestJSONLTurnEnd(t *testing.T) {
+	const reason = "max_turns"
 	var out bytes.Buffer
-	events.New("jsonl", &out, io.Discard).SessionEnd(ok)
+	events.New("jsonl", &out, io.Discard).TurnEnd(reason)
 
 	record := decodeRecord(t, out.String())
-	if record.Type != "session_end" {
-		t.Errorf("type = %q, want %q", record.Type, "session_end")
+	if record.Type != "turn_end" {
+		t.Errorf("type = %q, want %q", record.Type, "turn_end")
 	}
-	if record.OK == nil {
-		t.Fatal("ok is omitted, must be present even when false")
-	}
-	if *record.OK != ok {
-		t.Errorf("ok = %v, want %v", *record.OK, ok)
+	if record.Reason != reason {
+		t.Errorf("reason = %q, want %q", record.Reason, reason)
 	}
 }
 
@@ -197,11 +195,11 @@ func TestTextSessionStart(t *testing.T) {
 	}
 }
 
-func TestTextSessionEnd(t *testing.T) {
+func TestTextTurnEnd(t *testing.T) {
 	var out, log bytes.Buffer
-	events.New("text", &out, &log).SessionEnd(true)
+	events.New("text", &out, &log).TurnEnd("answer")
 	if out.Len() != 0 || log.Len() != 0 {
-		t.Errorf("session end wrote stdout=%q stderr=%q, want no output", out.String(), log.String())
+		t.Errorf("turn end wrote stdout=%q stderr=%q, want no output", out.String(), log.String())
 	}
 }
 
@@ -266,7 +264,7 @@ func TestTextToolResult(t *testing.T) {
 		want = "[tool] ex-tool exit 0 (12ms)"
 	)
 	var out, log bytes.Buffer
-	events.New("text", &out, &log).ToolResult("ex_tool_call", name, 0, 12, "ex-output", false)
+	events.New("text", &out, &log).ToolResult("ex_tool_call", name, time.Now(), 0, 12, "ex-output", false)
 
 	lines := strings.Split(log.String(), "\n")
 	if len(lines) < 1 || lines[0] != want {

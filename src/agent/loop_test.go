@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/WywySenarios/wc-harness/src/agent"
 	"github.com/WywySenarios/wc-harness/src/llm"
@@ -45,11 +46,11 @@ func (f *fakeEmitter) AssistantMessage(text string) {
 
 func (f *fakeEmitter) ToolCall(string, string, string) {}
 
-func (f *fakeEmitter) ToolResult(string, string, int, int64, string, bool) {}
+func (f *fakeEmitter) ToolResult(string, string, time.Time, int, int64, string, bool) {}
 
 func (f *fakeEmitter) Error(string) {}
 
-func (f *fakeEmitter) SessionEnd(bool) {}
+func (f *fakeEmitter) TurnEnd(string) {}
 
 // TestRunEmitsAnswer proves Run sends the prompt to the client and emits the
 // streamed answer followed by the final message.

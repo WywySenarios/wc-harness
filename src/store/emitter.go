@@ -2,12 +2,14 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"time"
-
-	"github.com/WywySenarios/wc-harness/src/events"
 )
+
+// callRef ties a provider tool-call id to its persisted events row.
+type callRef struct {
+	eventID int64
+}
 
 // Emitter persists every event and records the first write error.
 type Emitter struct {
@@ -18,11 +20,17 @@ type Emitter struct {
 	mu       sync.Mutex
 	seq      int
 	firstErr error
+	calls    map[string]callRef
 }
 
 // NewEmitter returns an emitter that inserts events for sessionID.
 func NewEmitter(ctx context.Context, store *Store, sessionID string) *Emitter {
-	return &Emitter{ctx: ctx, store: store, sessionID: sessionID}
+	return &Emitter{
+		ctx:       ctx,
+		store:     store,
+		sessionID: sessionID,
+		calls:     make(map[string]callRef),
+	}
 }
 
 // Err returns the first persistence error, if any.
@@ -32,64 +40,83 @@ func (e *Emitter) Err() error {
 	return e.firstErr
 }
 
-func (e *Emitter) emit(record events.Record) {
+func (e *Emitter) appendEvent(event Event) (int64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.firstErr != nil {
-		return
-	}
-	payload, err := json.Marshal(record)
-	if err != nil {
-		e.firstErr = err
-		return
+		return 0, e.firstErr
 	}
 	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
-	if err := e.store.AppendEvent(ctx, e.sessionID, e.seq, record.Type, payload); err != nil {
+	id, err := e.store.AppendEvent(ctx, e.sessionID, e.seq, event)
+	if err != nil {
 		e.firstErr = err
-		return
+		return 0, err
 	}
 	e.seq++
+	return id, nil
 }
 
-func (e *Emitter) SessionStart(sessionID, model string) {
-	e.emit(events.Record{Type: "session_start", SessionID: sessionID, Model: model})
-}
+// SessionStart is console-only: the sessions row already carries the model.
+func (e *Emitter) SessionStart(string, string) {}
 
 func (e *Emitter) AssistantDelta(text string) {
 	if text == "" {
 		return
 	}
-	e.emit(events.Record{Type: "assistant_delta", Text: text})
+	_, _ = e.appendEvent(Event{Type: "assistant_delta", Text: text})
 }
 
 func (e *Emitter) AssistantMessage(text string) {
 	if text == "" {
 		return
 	}
-	e.emit(events.Record{Type: "assistant_message", Text: text})
+	_, _ = e.appendEvent(Event{Type: "assistant_message", Text: text})
 }
 
 func (e *Emitter) ToolCall(id, name, args string) {
-	e.emit(events.Record{Type: "tool_call", ID: id, Name: name, Args: args})
+	eventID, err := e.appendEvent(Event{
+		Type:      "tool_call",
+		CallID:    id,
+		Name:      name,
+		Arguments: args,
+	})
+	if err != nil {
+		return
+	}
+	e.mu.Lock()
+	e.calls[id] = callRef{eventID: eventID}
+	e.mu.Unlock()
+
+	// Record the requested input. Invalid arguments produce no row; the tool
+	// reports the usage error in its result.
+	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+	defer cancel()
+	_ = e.store.RecordToolInput(ctx, eventID, name, args)
 }
 
-func (e *Emitter) ToolResult(id, name string, exit int, durationMS int64, output string, truncated bool) {
-	e.emit(events.Record{
-		Type:       "tool_result",
-		ID:         id,
-		Name:       name,
-		Exit:       &exit,
-		DurationMS: durationMS,
-		Output:     output,
-		Truncated:  truncated,
+func (e *Emitter) ToolResult(id, _ string, startedAt time.Time, exit int, durationMS int64, output string, truncated bool) {
+	e.mu.Lock()
+	ref, ok := e.calls[id]
+	e.mu.Unlock()
+	if !ok {
+		return
+	}
+	_, _ = e.appendEvent(Event{
+		Type:        "tool_result",
+		CallEventID: ref.eventID,
+		StartedAt:   startedAt,
+		ExitCode:    exit,
+		DurationMS:  durationMS,
+		Output:      output,
+		Truncated:   truncated,
 	})
 }
 
 func (e *Emitter) Error(message string) {
-	e.emit(events.Record{Type: "error", Message: message})
+	_, _ = e.appendEvent(Event{Type: "error", Message: message})
 }
 
-func (e *Emitter) SessionEnd(ok bool) {
-	e.emit(events.Record{Type: "session_end", OK: &ok})
+func (e *Emitter) TurnEnd(reason string) {
+	_, _ = e.appendEvent(Event{Type: "turn_end", Reason: reason})
 }

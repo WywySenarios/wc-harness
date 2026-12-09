@@ -47,6 +47,7 @@ type Result struct {
 	Stdout    string
 	Stderr    string
 	Duration  time.Duration
+	StartedAt time.Time
 	Truncated bool
 }
 
@@ -181,10 +182,12 @@ func (t Tool) Run(ctx context.Context, dir, argsJSON string) (Result, error) {
 
 	start := time.Now()
 	err := cmd.Run()
+
 	result := Result{
 		Stdout:    stdout.buf.String(),
 		Stderr:    stderr.buf.String(),
 		Duration:  time.Since(start),
+		StartedAt: start,
 		Truncated: stdout.truncated || stderr.truncated,
 	}
 

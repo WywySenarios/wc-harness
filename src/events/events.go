@@ -7,7 +7,12 @@ import (
 	"io"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+// maxConsoleArgs bounds tool arguments in console output only.
+// The database emitter still receives the full arguments.
+const maxConsoleArgs = 500
 
 // Emitter receives the progress of one run.
 type Emitter interface {
@@ -20,11 +25,11 @@ type Emitter interface {
 	// ToolCall reports a tool invocation.
 	ToolCall(id, name, args string)
 	// ToolResult reports the outcome of a tool invocation.
-	ToolResult(id, name string, exit int, durationMS int64, output string, truncated bool)
+	ToolResult(id, name string, startedAt time.Time, exit int, durationMS int64, output string, truncated bool)
 	// Error reports a run failure.
 	Error(message string)
-	// SessionEnd reports whether the run succeeded.
-	SessionEnd(ok bool)
+	// TurnEnd reports why the current harness invocation stopped.
+	TurnEnd(reason string)
 }
 
 // New returns a text emitter for "jsonl" and a human emitter otherwise.
@@ -74,9 +79,9 @@ func (e *multiEmitter) ToolCall(id, name, args string) {
 	}
 }
 
-func (e *multiEmitter) ToolResult(id, name string, exit int, durationMS int64, output string, truncated bool) {
+func (e *multiEmitter) ToolResult(id, name string, startedAt time.Time, exit int, durationMS int64, output string, truncated bool) {
 	for _, emitter := range e.emitters {
-		emitter.ToolResult(id, name, exit, durationMS, output, truncated)
+		emitter.ToolResult(id, name, startedAt, exit, durationMS, output, truncated)
 	}
 }
 
@@ -86,9 +91,9 @@ func (e *multiEmitter) Error(message string) {
 	}
 }
 
-func (e *multiEmitter) SessionEnd(ok bool) {
+func (e *multiEmitter) TurnEnd(reason string) {
 	for _, emitter := range e.emitters {
-		emitter.SessionEnd(ok)
+		emitter.TurnEnd(reason)
 	}
 }
 
@@ -105,7 +110,7 @@ type Record struct {
 	Output     string `json:"output,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
 	Message    string `json:"message,omitempty"`
-	OK         *bool  `json:"ok,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 type jsonEmitter struct {
@@ -140,10 +145,10 @@ func (e *jsonEmitter) AssistantMessage(text string) {
 }
 
 func (e *jsonEmitter) ToolCall(id, name, args string) {
-	e.emit(Record{Type: "tool_call", ID: id, Name: name, Args: args})
+	e.emit(Record{Type: "tool_call", ID: id, Name: name, Args: clip(args, maxConsoleArgs)})
 }
 
-func (e *jsonEmitter) ToolResult(id, name string, exit int, durationMS int64, output string, truncated bool) {
+func (e *jsonEmitter) ToolResult(id, name string, _ time.Time, exit int, durationMS int64, output string, truncated bool) {
 	e.emit(Record{
 		Type:       "tool_result",
 		ID:         id,
@@ -159,8 +164,8 @@ func (e *jsonEmitter) Error(message string) {
 	e.emit(Record{Type: "error", Message: message})
 }
 
-func (e *jsonEmitter) SessionEnd(ok bool) {
-	e.emit(Record{Type: "session_end", OK: &ok})
+func (e *jsonEmitter) TurnEnd(reason string) {
+	e.emit(Record{Type: "turn_end", Reason: reason})
 }
 
 type textEmitter struct {
@@ -184,10 +189,10 @@ func (e *textEmitter) AssistantMessage(text string) {
 
 func (e *textEmitter) ToolCall(_ string, name, args string) {
 	// Best effort: stderr is the process log.
-	_, _ = fmt.Fprintf(e.log, "[tool] %s %s\n", name, args)
+	_, _ = fmt.Fprintf(e.log, "[tool] %s %s\n", name, clip(args, maxConsoleArgs))
 }
 
-func (e *textEmitter) ToolResult(_ string, name string, exit int, durationMS int64, _ string, _ bool) {
+func (e *textEmitter) ToolResult(_ string, name string, _ time.Time, exit int, durationMS int64, _ string, _ bool) {
 	// Best effort: stderr is the process log.
 	_, _ = fmt.Fprintf(e.log, "[tool] %s exit %d (%s)\n", name, exit, (time.Duration(durationMS) * time.Millisecond).Round(time.Millisecond))
 }
@@ -197,4 +202,16 @@ func (e *textEmitter) Error(message string) {
 	_, _ = fmt.Fprintf(e.log, "wc-harness: %s\n", message)
 }
 
-func (e *textEmitter) SessionEnd(bool) {}
+func (e *textEmitter) TurnEnd(string) {}
+
+// clip cuts s to at most limit bytes without splitting a UTF-8 rune.
+func clip(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}

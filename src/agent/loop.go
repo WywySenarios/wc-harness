@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/WywySenarios/wc-harness/src/events"
@@ -20,7 +21,6 @@ Run one command per call.
 When the task is complete, reply with a short summary and do not call a tool.`
 
 const (
-	maxToolArgsLog  = 500
 	maxToolContent  = 32 << 10
 	maxEventContent = 4 << 10
 )
@@ -98,12 +98,13 @@ func (a *Agent) Run(ctx context.Context, prompt string) error {
 
 func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, error) {
 	emit := a.emitter()
-	emit.ToolCall(call.ID, call.Function.Name, truncate(call.Function.Arguments, maxToolArgsLog))
+	// The console emitters clip this; the database keeps the full arguments.
+	emit.ToolCall(call.ID, call.Function.Name, call.Function.Arguments)
 
 	tool, ok := a.Tools.Lookup(call.Function.Name)
 	if !ok {
 		message := fmt.Sprintf("error: unknown tool %q", call.Function.Name)
-		emit.ToolResult(call.ID, call.Function.Name, -1, 0, message, false)
+		emit.ToolResult(call.ID, call.Function.Name, time.Now(), -1, 0, message, false)
 		return message, nil
 	}
 
@@ -113,12 +114,12 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, error) 
 			return "", ctx.Err()
 		}
 		message := "error: " + err.Error()
-		emit.ToolResult(call.ID, tool.Name, -1, 0, message, false)
+		emit.ToolResult(call.ID, tool.Name, time.Now(), -1, 0, message, false)
 		return message, nil
 	}
 
 	rendered := renderResult(result)
-	emit.ToolResult(call.ID, tool.Name, result.ExitCode, result.Duration.Milliseconds(), truncate(rendered, maxEventContent), len(rendered) > maxEventContent || result.Truncated)
+	emit.ToolResult(call.ID, tool.Name, result.StartedAt, result.ExitCode, result.Duration.Milliseconds(), truncate(rendered, maxEventContent), len(rendered) > maxEventContent || result.Truncated)
 
 	return truncate(rendered, maxToolContent), nil
 }

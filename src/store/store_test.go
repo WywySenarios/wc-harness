@@ -2,7 +2,6 @@ package store_test
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strconv"
@@ -77,39 +76,37 @@ func testDB(t *testing.T) (*store.Store, *pgxpool.Pool, string, context.Context)
 	return st, pool, id, ctx
 }
 
-// @TODO claim tests: pending -> running true, second claim false, completed/failed false, missing id error.
 func TestStoreSessionLifecycle(t *testing.T) {
 	st, pool, id, ctx := testDB(t)
 
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	claimed, err := st.ClaimSession(ctx, id)
+	claimed, err := st.ClaimSession(ctx, id, "ex-model")
 	if err != nil {
 		t.Fatalf("ClaimSession: %v", err)
 	}
 	if !claimed {
 		t.Fatal("ClaimSession = false, want true")
 	}
-	var status string
-	if err := pool.QueryRow(ctx, `SELECT status FROM sessions WHERE id = $1`, id).Scan(&status); err != nil {
-		t.Fatalf("read status: %v", err)
+	var status, model string
+	if err := pool.QueryRow(ctx, `SELECT status, model FROM sessions WHERE id = $1`, id).Scan(&status, &model); err != nil {
+		t.Fatalf("read session: %v", err)
 	}
-	if status != "running" {
-		t.Errorf("status = %q, want running", status)
+	if status != "active" {
+		t.Errorf("status = %q, want active", status)
+	}
+	if model != "ex-model" {
+		t.Errorf("model = %q, want ex-model", model)
 	}
 
 	for seq, text := range []string{"ex-he", "ex-llo"} {
-		payload, err := json.Marshal(map[string]any{"type": "assistant_delta", "text": text})
-		if err != nil {
-			t.Fatalf("marshal event %d: %v", seq, err)
-		}
-		if err := st.AppendEvent(ctx, id, seq, "assistant_delta", payload); err != nil {
+		if _, err := st.AppendEvent(ctx, id, seq, store.Event{Type: "assistant_delta", Text: text}); err != nil {
 			t.Fatalf("AppendEvent %d: %v", seq, err)
 		}
 	}
 
-	rows, err := pool.Query(ctx, `SELECT seq FROM events WHERE session_id = $1 ORDER BY seq`, id)
+	rows, err := pool.Query(ctx, `SELECT seq FROM event_feed WHERE session_id = $1 ORDER BY seq`, id)
 	if err != nil {
 		t.Fatalf("read events: %v", err)
 	}
@@ -130,15 +127,18 @@ func TestStoreSessionLifecycle(t *testing.T) {
 		t.Errorf("seqs = %v, want [0 1]", seqs)
 	}
 
-	if err := st.FinishSession(ctx, id, "completed"); err != nil {
-		t.Fatalf("FinishSession: %v", err)
+	if err := st.FinishTurn(ctx, id, "answer"); err != nil {
+		t.Fatalf("FinishTurn: %v", err)
 	}
-	var finished *time.Time
-	if err := pool.QueryRow(ctx, `SELECT finished_at FROM sessions WHERE id = $1`, id).Scan(&finished); err != nil {
-		t.Fatalf("read finished_at: %v", err)
+	var turnStatus, reason string
+	var inactive bool
+	if err := pool.QueryRow(ctx,
+		`SELECT status, inactivity_reason, inactive_since IS NOT NULL FROM sessions WHERE id = $1`, id,
+	).Scan(&turnStatus, &reason, &inactive); err != nil {
+		t.Fatalf("read turn state: %v", err)
 	}
-	if finished == nil {
-		t.Error("finished_at is NULL")
+	if turnStatus != "idle" || reason != "answer" || !inactive {
+		t.Errorf("turn state = %q/%q/%v, want idle/answer/true", turnStatus, reason, inactive)
 	}
 
 	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, id); err != nil {
@@ -159,7 +159,7 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if claimed, err := st.ClaimSession(ctx, id); err != nil {
+	if claimed, err := st.ClaimSession(ctx, id, "ex-model"); err != nil {
 		t.Fatalf("ClaimSession: %v", err)
 	} else if !claimed {
 		t.Fatal("ClaimSession = false, want true")
@@ -167,26 +167,28 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	emitter := store.NewEmitter(context.WithoutCancel(ctx), st, id)
 	emitter.SessionStart(id, "ex-model")
 	emitter.AssistantDelta("ex-text")
-	emitter.SessionEnd(true)
+	emitter.TurnEnd("answer")
 	if err := emitter.Err(); err != nil {
 		t.Fatalf("Err: %v", err)
 	}
 
-	rows, err := pool.Query(ctx, `SELECT seq, type, payload FROM events WHERE session_id = $1 ORDER BY seq`, id)
+	rows, err := pool.Query(ctx,
+		`SELECT seq, type, text, turn_end_reason FROM event_feed WHERE session_id = $1 ORDER BY seq`, id)
 	if err != nil {
 		t.Fatalf("read events: %v", err)
 	}
 	defer rows.Close()
 
 	type event struct {
-		seq     int
-		typ     string
-		payload []byte
+		seq    int
+		typ    string
+		text   *string
+		reason *string
 	}
 	var events []event
 	for rows.Next() {
 		var e event
-		if err := rows.Scan(&e.seq, &e.typ, &e.payload); err != nil {
+		if err := rows.Scan(&e.seq, &e.typ, &e.text, &e.reason); err != nil {
 			t.Fatalf("scan event: %v", err)
 		}
 		events = append(events, e)
@@ -194,18 +196,13 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows: %v", err)
 	}
-	if len(events) != 3 {
-		t.Fatalf("events = %d, want 3", len(events))
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2", len(events))
 	}
-	if events[1].typ != "assistant_delta" {
-		t.Errorf("type = %q, want assistant_delta", events[1].typ)
+	if events[0].typ != "assistant_delta" || events[0].text == nil || *events[0].text != "ex-text" {
+		t.Errorf("event 0 = %+v, want assistant_delta ex-text", events[0])
 	}
-
-	var record map[string]any
-	if err := json.Unmarshal(events[1].payload, &record); err != nil {
-		t.Fatalf("decode payload: %v", err)
-	}
-	if record["type"] != "assistant_delta" || record["text"] != "ex-text" {
-		t.Errorf("payload = %v, want assistant_delta ex-text", record)
+	if events[1].typ != "turn_end" || events[1].reason == nil || *events[1].reason != "answer" {
+		t.Errorf("event 1 = %+v, want turn_end answer", events[1])
 	}
 }
