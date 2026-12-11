@@ -70,12 +70,16 @@ func TestRunEmitsAnswer(t *testing.T) {
 		Events:   emitter,
 	}
 
-	if err := runner.Run(context.Background(), prompt); err != nil {
+	history := []llm.Message{{Role: "user", Content: prompt}}
+	if err := runner.Run(context.Background(), history); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
 	if len(client.messages) != 2 {
 		t.Fatalf("messages = %d, want 2", len(client.messages))
+	}
+	if client.messages[0].Role != "system" {
+		t.Errorf("first role = %q, want system", client.messages[0].Role)
 	}
 	if client.messages[1].Content != prompt {
 		t.Errorf("user prompt = %q, want %q", client.messages[1].Content, prompt)

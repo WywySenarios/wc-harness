@@ -268,7 +268,7 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID string, seq int, even
 	}
 
 	switch event.Type {
-	case "assistant_delta", "assistant_message":
+	case "user_message", "assistant_delta", "assistant_message":
 		_, err = tx.Exec(ctx,
 			`INSERT INTO event_text (event_id, event_type, body) VALUES ($1, $2, $3)`,
 			id, event.Type, event.Text)
@@ -330,4 +330,69 @@ func (s *Store) FinishTurn(ctx context.Context, id, workerID, reason string) err
 		return fmt.Errorf("finish turn: %w", err)
 	}
 	return nil
+}
+
+// Message is one turn replayed into a new model request.
+type Message struct {
+	Role    string
+	Content string
+}
+
+// LoadConversation rebuilds the chat history for a session from the event feed.
+// Each user message pairs with the last assistant message from that turn; tool
+// traffic and streamed deltas are not replayed.
+func (s *Store) LoadConversation(ctx context.Context, id string) ([]Message, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT type, text
+		   FROM event_feed
+		  WHERE session_id = $1 AND type IN ('user_message', 'assistant_message')
+		  ORDER BY seq`,
+		id,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("load conversation: %w", err)
+	}
+	defer rows.Close()
+
+	var conversation []Message
+	lastAssistant := -1
+	for rows.Next() {
+		var typ string
+		var text *string
+		if err := rows.Scan(&typ, &text); err != nil {
+			return nil, fmt.Errorf("scan conversation: %w", err)
+		}
+		body := ""
+		if text != nil {
+			body = *text
+		}
+		switch typ {
+		case "user_message":
+			conversation = append(conversation, Message{Role: "user", Content: body})
+			lastAssistant = -1
+		case "assistant_message":
+			if lastAssistant >= 0 {
+				conversation[lastAssistant].Content = body
+			} else {
+				conversation = append(conversation, Message{Role: "assistant", Content: body})
+				lastAssistant = len(conversation) - 1
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("load conversation: %w", err)
+	}
+	return conversation, nil
+}
+
+// StartingSeq returns the next unused sequence number for a session.
+func (s *Store) StartingSeq(ctx context.Context, id string) (int, error) {
+	var seq int
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COALESCE(MAX(seq), -1) + 1 FROM events WHERE session_id = $1`,
+		id,
+	).Scan(&seq); err != nil {
+		return 0, fmt.Errorf("starting seq: %w", err)
+	}
+	return seq, nil
 }

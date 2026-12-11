@@ -24,13 +24,23 @@ type Emitter struct {
 }
 
 // NewEmitter returns an emitter that inserts events for sessionID.
+// It will initialize itself with the session's existing data.
 func NewEmitter(ctx context.Context, store *Store, sessionID string) *Emitter {
-	return &Emitter{
+	e := &Emitter{
 		ctx:       ctx,
 		store:     store,
 		sessionID: sessionID,
 		calls:     make(map[string]callRef),
 	}
+	seqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	seq, err := store.StartingSeq(seqCtx, sessionID)
+	if err != nil {
+		e.firstErr = err
+		return e
+	}
+	e.seq = seq
+	return e
 }
 
 // Err returns the first persistence error, if any.

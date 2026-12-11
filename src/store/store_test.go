@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -389,5 +390,85 @@ func TestListenWakeNotifiesAndCoalesces(t *testing.T) {
 	case <-wake:
 		t.Fatal("received a second coalesced wake, want at most one")
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestEmitterSeedsSeqAfterPriorEvents(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-seq"
+
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
+		t.Fatalf("ClaimSession = %v/%v, want true", claimed, err)
+	}
+	if _, err := st.AppendEvent(ctx, id, 0, store.Event{Type: "user_message", Text: "ex-question"}); err != nil {
+		t.Fatalf("append user message: %v", err)
+	}
+
+	emitter := store.NewEmitter(context.WithoutCancel(ctx), st, id)
+	emitter.AssistantDelta("ex-text")
+	if err := emitter.Err(); err != nil {
+		t.Fatalf("Err: %v", err)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT seq, type FROM events WHERE session_id = $1 ORDER BY seq`, id)
+	if err != nil {
+		t.Fatalf("read events: %v", err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var seq int
+		var typ string
+		if err := rows.Scan(&seq, &typ); err != nil {
+			t.Fatalf("scan event: %v", err)
+		}
+		got = append(got, fmt.Sprintf("%d:%s", seq, typ))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	want := []string{"0:user_message", "1:assistant_delta"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("events = %v, want %v", got, want)
+	}
+}
+
+func TestLoadConversationCollapsesTurns(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-conv"
+
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
+		t.Fatalf("ClaimSession = %v/%v, want true", claimed, err)
+	}
+
+	events := []store.Event{
+		{Type: "user_message", Text: "ex-q1"},
+		{Type: "assistant_delta", Text: "ex-stream"},
+		{Type: "assistant_message", Text: "ex-a1"},
+		{Type: "user_message", Text: "ex-q2"},
+	}
+	for seq, event := range events {
+		if _, err := st.AppendEvent(ctx, id, seq, event); err != nil {
+			t.Fatalf("append event %d: %v", seq, err)
+		}
+	}
+
+	got, err := st.LoadConversation(ctx, id)
+	if err != nil {
+		t.Fatalf("LoadConversation: %v", err)
+	}
+	want := []store.Message{
+		{Role: "user", Content: "ex-q1"},
+		{Role: "assistant", Content: "ex-a1"},
+		{Role: "user", Content: "ex-q2"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("conversation = %+v, want %+v", got, want)
 	}
 }

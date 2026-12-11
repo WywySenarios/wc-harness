@@ -59,12 +59,11 @@ func (a *Agent) emitter() events.Emitter {
 }
 
 // Run the agent loop until the model answers without a tool call.
-func (a *Agent) Run(ctx context.Context, prompt string) error {
+func (a *Agent) Run(ctx context.Context, history []llm.Message) error {
 	emit := a.emitter()
-	messages := []llm.Message{
-		{Role: "system", Content: SystemPrompt},
-		{Role: "user", Content: prompt},
-	}
+	messages := make([]llm.Message, 0, len(history)+1)
+	messages = append(messages, llm.Message{Role: "system", Content: SystemPrompt})
+	messages = append(messages, history...)
 
 	for turn := 0; turn < a.MaxTurns; turn++ {
 		message, err := a.Client.Stream(ctx, messages, a.Tools.Schemas(), func(text string) {

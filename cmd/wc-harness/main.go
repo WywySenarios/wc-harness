@@ -57,7 +57,7 @@ func run() int {
 	fuseSocket := flag.String("fuse-socket", "", "wc-fuse control socket; enables a FUSE workspace when set")
 	fuseProject := flag.String("fuse-project", "", "host project root to mount through wc-fuse")
 	sessionID := flag.String("session", "", "run exactly this session and exit; empty starts the worker loop")
-	promptPath := flag.String("prompt", "", "prompt file (default: <workspace>/PROMPT.md)")
+	promptPath := flag.String("prompt", "", "fallback prompt file for sessions without chat messages (default: <workspace>/PROMPT.md)")
 	eventsMode := flag.String("events", "text", "event output: text or jsonl")
 	flag.Usage = func() {
 		stderr("usage: %s [flags] [workspace]\n\n", filepath.Base(os.Args[0]))
@@ -277,13 +277,9 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("resolve workspace: %w", err))
 	}
 
-	promptData, err := os.ReadFile(o.promptPath)
+	messages, err := conversation(ctx, o.store, session, o.promptPath)
 	if err != nil {
-		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read prompt: %w", err))
-	}
-	prompt := strings.TrimSpace(string(promptData))
-	if prompt == "" {
-		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("prompt %s is empty", o.promptPath))
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
 	}
 
 	if o.fuseSocket != "" {
@@ -317,7 +313,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		Log:       os.Stderr,
 		Events:    emitter,
 	}
-	if err := runner.Run(ctx, prompt); err != nil {
+	if err := runner.Run(ctx, messages); err != nil {
 		reason := "failed"
 		code := 1
 		var maxTurns *agent.MaxTurnsError
@@ -343,6 +339,32 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		return 1
 	}
 	return 0
+}
+
+// conversation rebuilds the model input for a session. It prefers the stored
+// chat history and falls back to the prompt file for the legacy one-shot path.
+func conversation(ctx context.Context, st *store.Store, session, promptPath string) ([]llm.Message, error) {
+	history, err := st.LoadConversation(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	messages := make([]llm.Message, 0, len(history))
+	for _, message := range history {
+		messages = append(messages, llm.Message{Role: message.Role, Content: message.Content})
+	}
+	if len(messages) > 0 {
+		return messages, nil
+	}
+
+	promptData, err := os.ReadFile(promptPath)
+	if err != nil {
+		return nil, fmt.Errorf("read prompt: %w", err)
+	}
+	prompt := strings.TrimSpace(string(promptData))
+	if prompt == "" {
+		return nil, fmt.Errorf("prompt %s is empty", promptPath)
+	}
+	return []llm.Message{{Role: "user", Content: prompt}}, nil
 }
 
 // heartbeat extends the lease every 30s (lease: 90s).
