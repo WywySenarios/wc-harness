@@ -62,12 +62,13 @@ func TestRunEmitsAnswer(t *testing.T) {
 	client := &fakeClient{message: llm.Message{Role: "assistant", Content: answer}}
 	emitter := &fakeEmitter{}
 	runner := &agent.Agent{
-		Client:   client,
-		Tools:    &tools.Registry{},
-		MaxTurns: 1,
-		Out:      io.Discard,
-		Log:      io.Discard,
-		Events:   emitter,
+		Client:       client,
+		Tools:        &tools.Registry{},
+		SystemPrompt: "ex-system",
+		MaxTurns:     1,
+		Out:          io.Discard,
+		Log:          io.Discard,
+		Events:       emitter,
 	}
 
 	history := []llm.Message{{Role: "user", Content: prompt}}
@@ -80,6 +81,9 @@ func TestRunEmitsAnswer(t *testing.T) {
 	}
 	if client.messages[0].Role != "system" {
 		t.Errorf("first role = %q, want system", client.messages[0].Role)
+	}
+	if client.messages[0].Content != "ex-system" {
+		t.Errorf("system prompt = %q, want ex-system", client.messages[0].Content)
 	}
 	if client.messages[1].Content != prompt {
 		t.Errorf("user prompt = %q, want %q", client.messages[1].Content, prompt)

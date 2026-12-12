@@ -14,12 +14,6 @@ import (
 	"github.com/WywySenarios/wc-harness/src/tools"
 )
 
-// SystemPrompt is the instruction prepended to every conversation.
-const SystemPrompt = `You are a coding agent operating in one project workspace.
-Use the bash tool to inspect and modify files.
-Run one command per call.
-When the task is complete, reply with a short summary and do not call a tool.`
-
 const (
 	maxToolContent  = 32 << 10
 	maxEventContent = 4 << 10
@@ -41,13 +35,14 @@ func (e *MaxTurnsError) Error() string {
 
 // Agent drives one conversation against one tool registry.
 type Agent struct {
-	Client    StreamingClient
-	Tools     *tools.Registry
-	Workspace string
-	MaxTurns  int
-	Out       io.Writer
-	Log       io.Writer
-	Events    events.Emitter
+	Client       StreamingClient
+	Tools        *tools.Registry
+	Workspace    string
+	SystemPrompt string
+	MaxTurns     int
+	Out          io.Writer
+	Log          io.Writer
+	Events       events.Emitter
 }
 
 // emitter returns the configured emitter, defaulting to text output.
@@ -62,7 +57,7 @@ func (a *Agent) emitter() events.Emitter {
 func (a *Agent) Run(ctx context.Context, history []llm.Message) error {
 	emit := a.emitter()
 	messages := make([]llm.Message, 0, len(history)+1)
-	messages = append(messages, llm.Message{Role: "system", Content: SystemPrompt})
+	messages = append(messages, llm.Message{Role: "system", Content: a.SystemPrompt})
 	messages = append(messages, history...)
 
 	for turn := 0; turn < a.MaxTurns; turn++ {

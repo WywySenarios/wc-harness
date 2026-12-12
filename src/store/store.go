@@ -146,6 +146,18 @@ func (s *Store) ClaimNext(ctx context.Context, workerID, model string) (string, 
 	return id, true, nil
 }
 
+// SessionAgent returns the agent the session should use for its next turn.
+func (s *Store) SessionAgent(ctx context.Context, id string) (string, error) {
+	var name string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT agent FROM sessions WHERE id = $1`,
+		id,
+	).Scan(&name); err != nil {
+		return "", fmt.Errorf("session agent: %w", err)
+	}
+	return name, nil
+}
+
 // Heartbeat extends the lease.
 // It returns false when this worker no longer owns the session, which means another worker has reclaimed it.
 func (s *Store) Heartbeat(ctx context.Context, id, workerID string) (bool, error) {
@@ -248,6 +260,7 @@ type Event struct {
 
 	Message string
 	Reason  string
+	Agent   string
 }
 
 // AppendEvent atomically inserts the base event row and its typed child.
@@ -289,8 +302,9 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID string, seq int, even
 			id, event.Message)
 	case "turn_end":
 		_, err = tx.Exec(ctx,
-			`INSERT INTO event_turn_end (event_id, event_type, reason) VALUES ($1, 'turn_end', $2)`,
-			id, event.Reason)
+			`INSERT INTO event_turn_end (event_id, event_type, reason, agent)
+			 VALUES ($1, 'turn_end', $2, NULLIF($3, ''))`,
+			id, event.Reason, event.Agent)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("append event %s: %w", event.Type, err)

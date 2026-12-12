@@ -179,6 +179,7 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	}
 	emitter := store.NewEmitter(context.WithoutCancel(ctx), st, id)
 	emitter.SessionStart(id, "ex-model")
+	emitter.SetAgent("reviewer")
 	emitter.AssistantDelta("ex-text")
 	emitter.TurnEnd("answer")
 	if err := emitter.Err(); err != nil {
@@ -217,6 +218,18 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	}
 	if events[1].typ != "turn_end" || events[1].reason == nil || *events[1].reason != "answer" {
 		t.Errorf("event 1 = %+v, want turn_end answer", events[1])
+	}
+
+	var agent *string
+	if err := pool.QueryRow(ctx,
+		`SELECT te.agent FROM event_turn_end te
+		   JOIN events e ON e.id = te.event_id
+		  WHERE e.session_id = $1`, id,
+	).Scan(&agent); err != nil {
+		t.Fatalf("read turn-end agent: %v", err)
+	}
+	if agent == nil || *agent != "reviewer" {
+		t.Errorf("turn-end agent = %v, want reviewer", agent)
 	}
 }
 
@@ -433,6 +446,48 @@ func TestEmitterSeedsSeqAfterPriorEvents(t *testing.T) {
 	want := []string{"0:user_message", "1:assistant_delta"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("events = %v, want %v", got, want)
+	}
+}
+
+func TestSessionAgentDefaultAndConstraint(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-agent"
+
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	got, err := st.SessionAgent(ctx, id)
+	if err != nil {
+		t.Fatalf("SessionAgent default: %v", err)
+	}
+	if got != "scribe" {
+		t.Errorf("default agent = %q, want scribe", got)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET agent = 'reviewer' WHERE id = $1`, id); err != nil {
+		t.Fatalf("set agent: %v", err)
+	}
+	if got, err = st.SessionAgent(ctx, id); err != nil {
+		t.Fatalf("SessionAgent: %v", err)
+	}
+	if got != "reviewer" {
+		t.Errorf("agent = %q, want reviewer", got)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET agent = 'Bad Name' WHERE id = $1`, id); err == nil {
+		t.Error("invalid agent update = nil, want a check constraint error")
+	}
+
+	var nullable string
+	if err := pool.QueryRow(ctx,
+		`SELECT is_nullable FROM information_schema.columns
+		  WHERE table_schema = current_schema()
+		    AND table_name = 'sessions' AND column_name = 'agent'`,
+	).Scan(&nullable); err != nil {
+		t.Fatalf("read column metadata: %v", err)
+	}
+	if nullable != "NO" {
+		t.Errorf("agent is_nullable = %q, want NO", nullable)
 	}
 }
 

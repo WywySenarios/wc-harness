@@ -29,6 +29,7 @@ import (
 type sessionOptions struct {
 	workspace   string
 	promptPath  string
+	agentsDir   string
 	maxTurns    int
 	fuseSocket  string
 	fuseProject string
@@ -58,6 +59,7 @@ func run() int {
 	fuseProject := flag.String("fuse-project", "", "host project root to mount through wc-fuse")
 	sessionID := flag.String("session", "", "run exactly this session and exit; empty starts the worker loop")
 	promptPath := flag.String("prompt", "", "fallback prompt file for sessions without chat messages (default: <workspace>/PROMPT.md)")
+	agentsDir := flag.String("agents-dir", "", "agent roster directory (agents.yaml plus prompt files)")
 	eventsMode := flag.String("events", "text", "event output: text or jsonl")
 	flag.Usage = func() {
 		stderr("usage: %s [flags] [workspace]\n\n", filepath.Base(os.Args[0]))
@@ -89,6 +91,10 @@ func run() int {
 	}
 	if *promptPath == "" {
 		*promptPath = filepath.Join(workspace, "PROMPT.md")
+	}
+	if *agentsDir == "" {
+		stderr("wc-harness: -agents-dir is required\n")
+		return 2
 	}
 
 	oneShot := *sessionID != ""
@@ -163,6 +169,7 @@ func run() int {
 	opts := sessionOptions{
 		workspace:   workspace,
 		promptPath:  *promptPath,
+		agentsDir:   *agentsDir,
 		maxTurns:    *maxTurns,
 		fuseSocket:  *fuseSocket,
 		fuseProject: *fuseProject,
@@ -277,6 +284,16 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("resolve workspace: %w", err))
 	}
 
+	agentName, err := o.store.SessionAgent(ctx, session)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read session agent: %w", err))
+	}
+	dbEmitter.SetAgent(agentName)
+	systemPrompt, err := agent.LoadAgentPrompt(o.agentsDir, agentName)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
+	}
+
 	messages, err := conversation(ctx, o.store, session, o.promptPath)
 	if err != nil {
 		return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
@@ -297,7 +314,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, o.fuseProject, session)
 	}
 
-	stderr("==> session=%s model=%s workspace=%s tools=%d\n", session, o.cfg.Model, absWorkspace, o.registry.Len())
+	stderr("==> session=%s agent=%s model=%s workspace=%s tools=%d\n", session, agentName, o.cfg.Model, absWorkspace, o.registry.Len())
 
 	runner := &agent.Agent{
 		Client: &llm.Client{
@@ -306,12 +323,13 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 			Model:           o.cfg.Model,
 			ReasoningEffort: o.cfg.ReasoningEffort,
 		},
-		Tools:     o.registry,
-		Workspace: absWorkspace,
-		MaxTurns:  o.maxTurns,
-		Out:       os.Stdout,
-		Log:       os.Stderr,
-		Events:    emitter,
+		Tools:        o.registry,
+		Workspace:    absWorkspace,
+		SystemPrompt: systemPrompt,
+		MaxTurns:     o.maxTurns,
+		Out:          os.Stdout,
+		Log:          os.Stderr,
+		Events:       emitter,
 	}
 	if err := runner.Run(ctx, messages); err != nil {
 		reason := "failed"

@@ -16,6 +16,7 @@ type Emitter struct {
 	ctx       context.Context
 	store     *Store
 	sessionID string
+	agent     string
 
 	mu       sync.Mutex
 	seq      int
@@ -43,6 +44,13 @@ func NewEmitter(ctx context.Context, store *Store, sessionID string) *Emitter {
 	return e
 }
 
+// SetAgent records the agent used for this turn.
+func (e *Emitter) SetAgent(agent string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.agent = agent
+}
+
 // Err returns the first persistence error, if any.
 func (e *Emitter) Err() error {
 	e.mu.Lock()
@@ -55,6 +63,9 @@ func (e *Emitter) appendEvent(event Event) (int64, error) {
 	defer e.mu.Unlock()
 	if e.firstErr != nil {
 		return 0, e.firstErr
+	}
+	if event.Type == "turn_end" {
+		event.Agent = e.agent
 	}
 	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 	defer cancel()
