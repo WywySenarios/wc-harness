@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -22,6 +23,12 @@ type Config struct {
 	DatabaseName     string
 	DatabaseUser     string
 	DatabasePassword string
+	// OTelEndpoint is the OTLP/HTTP collector endpoint. Empty disables
+	// telemetry, which is the default for local runs without a collector.
+	OTelEndpoint string
+	// LogDir is where wc-log writes its JSONL fallback. It must be writable;
+	// the pod points it at the /tmp emptyDir.
+	LogDir string
 }
 
 // @TODO remove: POC fail-closed; target is graceful degradation. A database
@@ -84,6 +91,11 @@ func Load(path string) (Config, error) {
 		return Config{}, ErrInvalidDatabasePort
 	}
 
+	logDir := get("WC_LOG_DIR")
+	if logDir == "" {
+		logDir = filepath.Join(os.TempDir(), "wc-logs")
+	}
+
 	return Config{
 		BaseURL:          baseURL,
 		Model:            get("WC_LLM_MODEL"),
@@ -94,6 +106,8 @@ func Load(path string) (Config, error) {
 		DatabaseName:     get("DATABASE_NAME"),
 		DatabaseUser:     get("DATABASE_APP_USERNAME"),
 		DatabasePassword: get("DATABASE_APP_PASSWORD"),
+		OTelEndpoint:     get("WC_OTEL_ENDPOINT"),
+		LogDir:           logDir,
 	}, nil
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/WywySenarios/wc-harness/src/llm"
 	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/tools"
+	wclog "github.com/WywySenarios/wc-log/log"
 )
 
 // sessionOptions is the state shared by every session a worker runs.
@@ -37,6 +38,7 @@ type sessionOptions struct {
 	registry    *tools.Registry
 	store       *store.Store
 	console     events.Emitter
+	logger      *wclog.Logger
 	workerID    string
 }
 
@@ -116,6 +118,17 @@ func run() int {
 
 	worker := workerID()
 
+	// Telemetry is optional: an empty endpoint keeps the harness on its
+	// existing stderr events, and a logger that fails to start must not stop a
+	// session.
+	logger, logErr := openTelemetry(cfg)
+	if logErr != nil {
+		stderr("wc-harness: telemetry disabled: %v\n", logErr)
+	}
+	if logger != nil {
+		defer func() { _ = logger.Shutdown() }()
+	}
+
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
 
@@ -177,6 +190,7 @@ func run() int {
 		registry:    registry,
 		store:       st,
 		console:     console,
+		logger:      logger,
 		workerID:    worker,
 	}
 
@@ -199,6 +213,20 @@ func run() int {
 	}
 
 	return workerLoop(rootCtx, stopCh, st.ListenWake(rootCtx), opts, setRunCancel)
+}
+
+// openTelemetry builds the wc-log logger. It returns (nil, nil) when no OTLP
+// endpoint is configured, which is the normal state for a run without a
+// collector.
+func openTelemetry(cfg config.Config) (*wclog.Logger, error) {
+	if cfg.OTelEndpoint == "" {
+		return nil, nil
+	}
+	return wclog.New(wclog.LoggerConfig{
+		ServiceName: "wc-harness",
+		Endpoint:    cfg.OTelEndpoint,
+		LogDir:      cfg.LogDir,
+	})
 }
 
 // workerLoop claims sessions until the pod is asked to stop.
@@ -300,7 +328,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 	}
 
 	if o.fuseSocket != "" {
-		fuse := client.New(o.fuseSocket, nil)
+		fuse := client.New(o.fuseSocket, o.logger)
 		mountPoint, err := fuse.Mount(session, o.fuseProject)
 		if err != nil {
 			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("mount workspace: %w", err))
@@ -330,6 +358,8 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		Out:          os.Stdout,
 		Log:          os.Stderr,
 		Events:       emitter,
+		Logger:       o.logger,
+		SessionID:    session,
 	}
 	if err := runner.Run(ctx, messages); err != nil {
 		reason := "failed"
