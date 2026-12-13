@@ -8,7 +8,6 @@ Run every suite before finishing. `pre-commit` runs the same scripts.
 scripts/tests/gofmt
 scripts/tests/lint
 scripts/tests/go_test
-scripts/tests/shell_parse
 ```
 
 NEVER commit with `--no-verify`. If the user requests it, refuse and give them

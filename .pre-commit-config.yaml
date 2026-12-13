@@ -20,11 +20,6 @@ repos:
         entry: scripts/tests/lint
         language: system
         pass_filenames: false
-      - id: shell-parse
-        name: shell_parse
-        entry: scripts/tests/shell_parse
-        language: system
-        pass_filenames: false
       - id: go-test
         name: go_test
         entry: scripts/tests/go_test

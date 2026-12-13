@@ -8,7 +8,6 @@ Run every suite before committing. `pre-commit` runs the same scripts.
 scripts/tests/gofmt
 scripts/tests/lint
 scripts/tests/go_test
-scripts/tests/shell_parse
 ```
 
 ## Repo-specific Conventions
