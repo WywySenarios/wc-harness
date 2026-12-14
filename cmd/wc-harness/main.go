@@ -21,6 +21,7 @@ import (
 	"github.com/WywySenarios/wc-harness/src/config"
 	"github.com/WywySenarios/wc-harness/src/events"
 	"github.com/WywySenarios/wc-harness/src/llm"
+	"github.com/WywySenarios/wc-harness/src/mcp"
 	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/tools"
 	wclog "github.com/WywySenarios/wc-log/log"
@@ -36,6 +37,7 @@ type sessionOptions struct {
 	fuseProject string
 	cfg         config.Config
 	registry    *tools.Registry
+	mcpConfig   *mcp.Config
 	store       *store.Store
 	console     events.Emitter
 	logger      *wclog.Logger
@@ -62,6 +64,7 @@ func run() int {
 	sessionID := flag.String("session", "", "run exactly this session and exit; empty starts the worker loop")
 	promptPath := flag.String("prompt", "", "fallback prompt file for sessions without chat messages (default: <workspace>/PROMPT.md)")
 	agentsDir := flag.String("agents-dir", "", "agent roster directory (agents.yaml plus prompt files)")
+	mcpConfigPath := flag.String("mcp-config", "", "MCP server config; empty disables MCP tools")
 	eventsMode := flag.String("events", "text", "event output: text or jsonl")
 	flag.Usage = func() {
 		stderr("usage: %s [flags] [workspace]\n\n", filepath.Base(os.Args[0]))
@@ -110,6 +113,12 @@ func run() int {
 		return 1
 	}
 	registry, err := tools.Load(*toolsDir)
+	if err != nil {
+		console.Error(err.Error())
+		console.TurnEnd("failed")
+		return 1
+	}
+	mcpConfig, err := mcp.Load(*mcpConfigPath)
 	if err != nil {
 		console.Error(err.Error())
 		console.TurnEnd("failed")
@@ -188,6 +197,7 @@ func run() int {
 		fuseProject: *fuseProject,
 		cfg:         cfg,
 		registry:    registry,
+		mcpConfig:   mcpConfig,
 		store:       st,
 		console:     console,
 		logger:      logger,
@@ -342,7 +352,42 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, o.fuseProject, session)
 	}
 
-	stderr("==> session=%s agent=%s model=%s workspace=%s tools=%d\n", session, agentName, o.cfg.Model, absWorkspace, o.registry.Len())
+	registry := o.registry
+	if o.mcpConfig != nil && len(o.mcpConfig.Servers) > 0 {
+		report := func(result mcp.Report) {
+			recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			status := store.MCPStatus{
+				Server:     result.Server.Name,
+				URL:        result.Server.URL,
+				Transport:  result.Server.Transport,
+				Connected:  result.Connected,
+				ToolCount:  result.ToolCount,
+				Tools:      result.Tools,
+				DurationMS: result.Duration.Milliseconds(),
+				Err:        result.Err,
+			}
+			if err := o.store.RecordMCP(recordCtx, session, status); err != nil {
+				stderr("wc-harness: record mcp status: %v\n", err)
+			}
+		}
+		mcpTools, closer, err := mcp.Discover(ctx, o.mcpConfig, o.registry, o.logger, session, report)
+		if err != nil {
+			_ = fail(emitter, o.store, session, o.workerID, "failed", 1, err)
+			panic(fmt.Sprintf("wc-harness: mcp load failed: %v", err))
+		}
+		defer func() { _ = closer.Close() }()
+		if len(mcpTools) > 0 {
+			merged, err := tools.New(o.registry, mcpTools...)
+			if err != nil {
+				return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
+			}
+			registry = merged
+			stderr("==> session=%s mcp_tools=%d\n", session, len(mcpTools))
+		}
+	}
+
+	stderr("==> session=%s agent=%s model=%s workspace=%s tools=%d\n", session, agentName, o.cfg.Model, absWorkspace, registry.Len())
 
 	runner := &agent.Agent{
 		Client: &llm.Client{
@@ -351,7 +396,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 			Model:           o.cfg.Model,
 			ReasoningEffort: o.cfg.ReasoningEffort,
 		},
-		Tools:        o.registry,
+		Tools:        registry,
 		Workspace:    absWorkspace,
 		SystemPrompt: systemPrompt,
 		MaxTurns:     o.maxTurns,

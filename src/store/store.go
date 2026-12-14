@@ -3,6 +3,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -323,6 +324,57 @@ func (s *Store) RecordToolInput(ctx context.Context, callEventID int64, tool, ar
 	)
 	if err != nil {
 		return fmt.Errorf("record tool input: %w", err)
+	}
+	return nil
+}
+
+// MCPStatus is one server's discovery outcome for one session.
+type MCPStatus struct {
+	Server     string
+	URL        string
+	Transport  string
+	Connected  bool
+	ToolCount  int
+	Tools      []string
+	DurationMS int64
+	Err        error
+}
+
+// RecordMCP upserts the latest discovery outcome for one server in a session.
+func (s *Store) RecordMCP(ctx context.Context, sessionID string, status MCPStatus) error {
+	state := "connected"
+	message := ""
+	if !status.Connected {
+		state = "failed"
+		if status.Err != nil {
+			message = status.Err.Error()
+		}
+	}
+	tools := status.Tools
+	if tools == nil {
+		tools = []string{}
+	}
+	encoded, err := json.Marshal(tools)
+	if err != nil {
+		return fmt.Errorf("encode mcp tools: %w", err)
+	}
+	_, err = s.pool.Exec(ctx,
+		`INSERT INTO session_mcp
+		     (session_id, server, url, transport, status, tool_count, tools, error, duration_ms, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, now())
+		 ON CONFLICT (session_id, server) DO UPDATE SET
+		     url = EXCLUDED.url,
+		     transport = EXCLUDED.transport,
+		     status = EXCLUDED.status,
+		     tool_count = EXCLUDED.tool_count,
+		     tools = EXCLUDED.tools,
+		     error = EXCLUDED.error,
+		     duration_ms = EXCLUDED.duration_ms,
+		     updated_at = now()`,
+		sessionID, status.Server, status.URL, status.Transport, state, status.ToolCount, encoded, message, status.DurationMS,
+	)
+	if err != nil {
+		return fmt.Errorf("record mcp status: %w", err)
 	}
 	return nil
 }

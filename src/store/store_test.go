@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
@@ -525,5 +526,61 @@ func TestLoadConversationCollapsesTurns(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("conversation = %+v, want %+v", got, want)
+	}
+}
+
+func TestRecordMCP(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-mcp"
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	if err := st.RecordMCP(ctx, id, store.MCPStatus{
+		Server: "docs", URL: "http://docs:2530/sse", Transport: "sse",
+		Connected: true, ToolCount: 2, Tools: []string{"docs_search", "docs_get"}, DurationMS: 12,
+	}); err != nil {
+		t.Fatalf("RecordMCP connected: %v", err)
+	}
+
+	var (
+		status    string
+		toolCount int
+		toolsJSON []byte
+	)
+	if err := pool.QueryRow(ctx,
+		`SELECT status, tool_count, tools FROM session_mcp WHERE session_id = $1 AND server = 'docs'`, id,
+	).Scan(&status, &toolCount, &toolsJSON); err != nil {
+		t.Fatalf("read mcp: %v", err)
+	}
+	if status != "connected" || toolCount != 2 {
+		t.Fatalf("mcp = %s/%d, want connected/2", status, toolCount)
+	}
+	var tools []string
+	if err := json.Unmarshal(toolsJSON, &tools); err != nil {
+		t.Fatalf("decode tools: %v", err)
+	}
+	if len(tools) != 2 || tools[0] != "docs_search" || tools[1] != "docs_get" {
+		t.Fatalf("tools = %v", tools)
+	}
+
+	if err := st.RecordMCP(ctx, id, store.MCPStatus{
+		Server: "docs", URL: "http://docs:2530/sse", Transport: "sse",
+		Connected: false, Err: fmt.Errorf("connection refused"),
+	}); err != nil {
+		t.Fatalf("RecordMCP failed: %v", err)
+	}
+	var message string
+	if err := pool.QueryRow(ctx,
+		`SELECT status, error FROM session_mcp WHERE session_id = $1 AND server = 'docs'`, id,
+	).Scan(&status, &message); err != nil {
+		t.Fatalf("read mcp after update: %v", err)
+	}
+	if status != "failed" || message != "connection refused" {
+		t.Fatalf("mcp = %s/%q, want failed/connection refused", status, message)
+	}
+
+	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, id); err != nil {
+		t.Fatalf("delete session: %v", err)
 	}
 }

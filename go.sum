@@ -4,6 +4,8 @@ github.com/WywySenarios/wc-fuse-client v0.0.0-20261126205701-ae3b3a97a027 h1:Py6
 github.com/WywySenarios/wc-fuse-client v0.0.0-20261126205701-ae3b3a97a027/go.mod h1:QukJzIaDDngRYwf480fkqBab/7mV4iFRdO+OyyW27WE=
 github.com/WywySenarios/wc-log v0.0.0-20261015214859-feab0a60cdd1 h1:OguVgvuYtnC4LDu5UbRvb/WZ5zrZuGi6/ch3Hd9GfHE=
 github.com/WywySenarios/wc-log v0.0.0-20261015214859-feab0a60cdd1/go.mod h1:pX9G7Ih64ArzH6GJ1ESSrLb9LOb7eVwaEnH08YozhY4=
+github.com/WywySenarios/wc-log v0.0.0-20261213223252-58c7a39b51c7 h1:NPEpYbtj7ROSpjRWIJpww4QAcF9cI8iS68LScaKFDgM=
+github.com/WywySenarios/wc-log v0.0.0-20261213223252-58c7a39b51c7/go.mod h1:eZHYXH/YEmBcGA3iXwSKMYAeHEXhhGsyDTaUYl9N/XM=
 github.com/cenkalti/backoff/v5 v5.0.3 h1:ZN+IMa753KfX5hd8vVaMixjnqRZ3y8CuJKRKj1xcsSM=
 github.com/cenkalti/backoff/v5 v5.0.3/go.mod h1:rkhZdG3JZukswDf7f0cwqPNk4K0sa+F97BxZthm/crw=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=

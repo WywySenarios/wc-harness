@@ -33,6 +33,9 @@ type Tool struct {
 	Description string
 	Parameters  json.RawMessage
 	Path        string
+	// Exec, when set, runs the tool in-process instead of Path.
+	// MCP tools shall use it to call the remote server.
+	Exec func(ctx context.Context, dir, argsJSON string) (Result, error)
 }
 
 // Registry is the set of tools available to the agent.
@@ -131,6 +134,29 @@ func Load(dir string) (*Registry, error) {
 	return registry, nil
 }
 
+// New returns a registry with base's tools followed by extra. Duplicate and
+// empty names are rejected so a bridge cannot shadow a staged tool.
+func New(base *Registry, extra ...Tool) (*Registry, error) {
+	merged := &Registry{tools: make(map[string]Tool, len(extra))}
+	if base != nil {
+		for _, name := range base.order {
+			merged.tools[name] = base.tools[name]
+			merged.order = append(merged.order, name)
+		}
+	}
+	for _, tool := range extra {
+		if tool.Name == "" {
+			return nil, fmt.Errorf("%w: empty tool name", ErrInvalidManifest)
+		}
+		if _, exists := merged.tools[tool.Name]; exists {
+			return nil, fmt.Errorf("%w: duplicate tool %q", ErrInvalidManifest, tool.Name)
+		}
+		merged.tools[tool.Name] = tool
+		merged.order = append(merged.order, tool.Name)
+	}
+	return merged, nil
+}
+
 // Len reports how many tools are registered.
 func (r *Registry) Len() int { return len(r.tools) }
 
@@ -163,6 +189,9 @@ func (t Tool) Run(ctx context.Context, dir, argsJSON string) (Result, error) {
 	trimmed := strings.TrimSpace(argsJSON)
 	if trimmed == "" || trimmed[0] != '{' || !json.Valid([]byte(trimmed)) {
 		return Result{}, ErrInvalidArguments
+	}
+	if t.Exec != nil {
+		return t.Exec(ctx, dir, trimmed)
 	}
 
 	cmd := exec.CommandContext(ctx, t.Path, trimmed)
