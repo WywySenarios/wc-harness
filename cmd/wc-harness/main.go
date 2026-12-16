@@ -22,6 +22,7 @@ import (
 	"github.com/WywySenarios/wc-harness/src/events"
 	"github.com/WywySenarios/wc-harness/src/llm"
 	"github.com/WywySenarios/wc-harness/src/mcp"
+	"github.com/WywySenarios/wc-harness/src/projects"
 	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/tools"
 	wclog "github.com/WywySenarios/wc-log/log"
@@ -29,19 +30,19 @@ import (
 
 // sessionOptions is the state shared by every session a worker runs.
 type sessionOptions struct {
-	workspace   string
-	promptPath  string
-	agentsDir   string
-	maxTurns    int
-	fuseSocket  string
-	fuseProject string
-	cfg         config.Config
-	registry    *tools.Registry
-	mcpConfig   *mcp.Config
-	store       *store.Store
-	console     events.Emitter
-	logger      *wclog.Logger
-	workerID    string
+	workspace     string
+	promptPath    string
+	agentsDir     string
+	maxTurns      int
+	fuseSocket    string
+	projectRoster *projects.Roster
+	cfg           config.Config
+	registry      *tools.Registry
+	mcpConfig     *mcp.Config
+	store         *store.Store
+	console       events.Emitter
+	logger        *wclog.Logger
+	workerID      string
 }
 
 func main() {
@@ -60,7 +61,7 @@ func run() int {
 	toolsDir := flag.String("tools", "tools", "staged tool tree (binaries + manifests/)")
 	maxTurns := flag.Int("max-turns", 10, "maximum model turns before aborting")
 	fuseSocket := flag.String("fuse-socket", "", "wc-fuse control socket; enables a FUSE workspace when set")
-	fuseProject := flag.String("fuse-project", "", "host project root to mount through wc-fuse")
+	projectsDir := flag.String("projects-dir", "", "project roster directory (projects.yaml name -> host root map)")
 	sessionID := flag.String("session", "", "run exactly this session and exit; empty starts the worker loop")
 	promptPath := flag.String("prompt", "", "fallback prompt file for sessions without chat messages (default: <workspace>/PROMPT.md)")
 	agentsDir := flag.String("agents-dir", "", "agent roster directory (agents.yaml plus prompt files)")
@@ -91,8 +92,8 @@ func run() int {
 		stderr("wc-harness: -max-turns must be at least 1\n")
 		return 2
 	}
-	if *fuseSocket != "" && *fuseProject == "" {
-		stderr("wc-harness: -fuse-project is required with -fuse-socket\n")
+	if *fuseSocket != "" && *projectsDir == "" {
+		stderr("wc-harness: -projects-dir is required with -fuse-socket\n")
 		return 2
 	}
 	if *eventsMode != "text" && *eventsMode != "jsonl" {
@@ -108,6 +109,16 @@ func run() int {
 	}
 
 	oneShot := *sessionID != ""
+
+	var projectRoster *projects.Roster
+	if *projectsDir != "" {
+		roster, err := projects.Load(*projectsDir)
+		if err != nil {
+			stderr("wc-harness: %v\n", err)
+			return 1
+		}
+		projectRoster = roster
+	}
 
 	console := events.New(*eventsMode, os.Stdout, os.Stderr)
 
@@ -194,19 +205,19 @@ func run() int {
 	defer st.Close()
 
 	opts := sessionOptions{
-		workspace:   workspace,
-		promptPath:  *promptPath,
-		agentsDir:   *agentsDir,
-		maxTurns:    *maxTurns,
-		fuseSocket:  *fuseSocket,
-		fuseProject: *fuseProject,
-		cfg:         cfg,
-		registry:    registry,
-		mcpConfig:   mcpConfig,
-		store:       st,
-		console:     console,
-		logger:      logger,
-		workerID:    worker,
+		workspace:     workspace,
+		promptPath:    *promptPath,
+		agentsDir:     *agentsDir,
+		maxTurns:      *maxTurns,
+		fuseSocket:    *fuseSocket,
+		projectRoster: projectRoster,
+		cfg:           cfg,
+		registry:      registry,
+		mcpConfig:     mcpConfig,
+		store:         st,
+		console:       console,
+		logger:        logger,
+		workerID:      worker,
 	}
 
 	if oneShot {
@@ -337,24 +348,39 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
 	}
 
+	projectName, err := o.store.SessionProject(ctx, session)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read session project: %w", err))
+	}
+	var projectRoot string
+	if o.projectRoster != nil {
+		projectRoot, err = o.projectRoster.Resolve(projectName)
+		if err != nil {
+			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("resolve project %q: %w", projectName, err))
+		}
+	}
+
 	messages, err := conversation(ctx, o.store, session, o.promptPath)
 	if err != nil {
 		return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
 	}
 
 	if o.fuseSocket != "" {
+		if projectRoot == "" {
+			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("project %q has no configured root", projectName))
+		}
 		fuse := client.New(o.fuseSocket, o.logger)
-		mountPoint, err := fuse.Mount(session, o.fuseProject)
+		mountPoint, err := fuse.Mount(session, projectRoot)
 		if err != nil {
 			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("mount workspace: %w", err))
 		}
 		defer func() {
-			if err := fuse.Unmount(session, o.fuseProject); err != nil {
+			if err := fuse.Unmount(session, projectRoot); err != nil {
 				stderr("wc-harness: unmount workspace: %v\n", err)
 			}
 		}()
 		absWorkspace = mountPoint
-		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, o.fuseProject, session)
+		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, projectRoot, session)
 	}
 
 	systemPrompt, err = agent.RenderSystemPrompt(systemPrompt, absWorkspace)

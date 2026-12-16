@@ -84,7 +84,7 @@ func TestStoreSessionLifecycle(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-life"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a")
@@ -170,7 +170,7 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-emit"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil {
@@ -240,9 +240,9 @@ func TestClaimNextOrdersAndSkipsLocked(t *testing.T) {
 	second := prefix + "-second"
 
 	if _, err := pool.Exec(ctx,
-		`INSERT INTO sessions (id, status, created_at) VALUES
-		     ($1, 'pending', '1970-01-01T00:00:00Z'),
-		     ($2, 'pending', '1970-01-02T00:00:00Z')`,
+		`INSERT INTO sessions (id, status, created_at, project) VALUES
+		     ($1, 'pending', '1970-01-01T00:00:00Z', 'fuse-test-project'),
+		     ($2, 'pending', '1970-01-02T00:00:00Z', 'fuse-test-project')`,
 		first, second,
 	); err != nil {
 		t.Fatalf("seed sessions: %v", err)
@@ -290,7 +290,7 @@ func TestHeartbeatDetectsLostLease(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-heart"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
@@ -315,7 +315,7 @@ func TestReapExpiredRequeuesThenFails(t *testing.T) {
 	id := prefix + "-reap"
 
 	if _, err := pool.Exec(ctx,
-		`INSERT INTO sessions (id, status, created_at) VALUES ($1, 'pending', '1970-01-01T00:00:00Z')`, id,
+		`INSERT INTO sessions (id, status, created_at, project) VALUES ($1, 'pending', '1970-01-01T00:00:00Z', 'fuse-test-project')`, id,
 	); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
@@ -379,7 +379,7 @@ func TestListenWakeNotifiesAndCoalesces(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 
 	id := prefix + "-wake"
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 
@@ -411,7 +411,7 @@ func TestEmitterSeedsSeqAfterPriorEvents(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-seq"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
@@ -454,7 +454,7 @@ func TestSessionAgentDefaultAndConstraint(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-agent"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	got, err := st.SessionAgent(ctx, id)
@@ -492,11 +492,79 @@ func TestSessionAgentDefaultAndConstraint(t *testing.T) {
 	}
 }
 
+func TestSessionProjectReadsAndUpdates(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-project"
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id,
+	); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	got, err := st.SessionProject(ctx, id)
+	if err != nil {
+		t.Fatalf("SessionProject: %v", err)
+	}
+	if got != "fuse-test-project" {
+		t.Errorf("project = %q, want fuse-test-project", got)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET project = 'wc' WHERE id = $1`, id); err != nil {
+		t.Fatalf("set project: %v", err)
+	}
+	if got, err = st.SessionProject(ctx, id); err != nil {
+		t.Fatalf("SessionProject after update: %v", err)
+	}
+	if got != "wc" {
+		t.Errorf("project = %q, want wc", got)
+	}
+}
+
+func TestSessionProjectRejectsInvalidName(t *testing.T) {
+	_, pool, prefix, ctx := testDB(t)
+	id := prefix + "-project"
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id,
+	); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET project = 'Bad Name' WHERE id = $1`, id); err == nil {
+		t.Error("invalid project update = nil, want a check constraint error")
+	}
+}
+
+func TestSessionProjectHasNoDefault(t *testing.T) {
+	_, pool, prefix, ctx := testDB(t)
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, prefix+"-project-default",
+	); err == nil {
+		t.Error("insert without project = nil, want a not-null error (there is no default)")
+	}
+
+	var defaultIsNull bool
+	var nullable string
+	if err := pool.QueryRow(ctx,
+		`SELECT column_default IS NULL, is_nullable FROM information_schema.columns
+		  WHERE table_schema = current_schema()
+		    AND table_name = 'sessions' AND column_name = 'project'`,
+	).Scan(&defaultIsNull, &nullable); err != nil {
+		t.Fatalf("read column metadata: %v", err)
+	}
+	if !defaultIsNull {
+		t.Error("project column has a default, want NULL")
+	}
+	if nullable != "NO" {
+		t.Errorf("project is_nullable = %q, want NO", nullable)
+	}
+}
+
 func TestLoadConversationCollapsesTurns(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-conv"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
@@ -532,7 +600,7 @@ func TestLoadConversationCollapsesTurns(t *testing.T) {
 func TestRecordMCP(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-mcp"
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status) VALUES ($1, 'pending')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
 

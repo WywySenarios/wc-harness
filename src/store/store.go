@@ -159,6 +159,18 @@ func (s *Store) SessionAgent(ctx context.Context, id string) (string, error) {
 	return name, nil
 }
 
+// SessionProject returns the project name the session should use for its next turn.
+func (s *Store) SessionProject(ctx context.Context, id string) (string, error) {
+	var name string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT project FROM sessions WHERE id = $1`,
+		id,
+	).Scan(&name); err != nil {
+		return "", fmt.Errorf("session project: %w", err)
+	}
+	return name, nil
+}
+
 // Heartbeat extends the lease.
 // It returns false when this worker no longer owns the session, which means another worker has reclaimed it.
 func (s *Store) Heartbeat(ctx context.Context, id, workerID string) (bool, error) {
