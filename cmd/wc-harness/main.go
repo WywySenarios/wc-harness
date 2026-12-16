@@ -78,6 +78,11 @@ func run() int {
 		flag.Usage()
 		return 2
 	}
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if configHome == "" || !filepath.IsAbs(configHome) {
+		stderr("wc-harness: XDG_CONFIG_HOME must be set to an absolute path\n")
+		return 2
+	}
 	workspace := "."
 	if flag.NArg() == 1 {
 		workspace = flag.Arg(0)
