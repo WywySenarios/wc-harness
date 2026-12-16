@@ -352,6 +352,11 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		stderr("==> fuse mount=%s project=%s session=%s\n", mountPoint, o.fuseProject, session)
 	}
 
+	systemPrompt, err = agent.RenderSystemPrompt(systemPrompt, absWorkspace)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
+	}
+
 	registry := o.registry
 	if o.mcpConfig != nil && len(o.mcpConfig.Servers) > 0 {
 		report := func(result mcp.Report) {
