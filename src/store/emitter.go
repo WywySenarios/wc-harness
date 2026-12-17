@@ -58,6 +58,14 @@ func (e *Emitter) Err() error {
 	return e.firstErr
 }
 
+// CallEventID returns the events.id persisted for a provider tool-call id.
+func (e *Emitter) CallEventID(callID string) (int64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ref, ok := e.calls[callID]
+	return ref.eventID, ok
+}
+
 func (e *Emitter) appendEvent(event Event) (int64, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

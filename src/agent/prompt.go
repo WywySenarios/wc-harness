@@ -40,13 +40,48 @@ type systemPromptData struct {
 // ErrUnknownAgent reports a session pinned to a name that is not in the roster.
 var ErrUnknownAgent = errors.New("unknown agent")
 
+// ErrNotSubagent reports an agent that may not be invoked via the task tool.
+var ErrNotSubagent = errors.New("agent is not available as a subagent")
+
 type roster struct {
 	Agents []rosterAgent `yaml:"agents"`
 }
 
 type rosterAgent struct {
-	Name   string   `yaml:"name"`
-	Prompt []string `yaml:"prompt"`
+	Name     string   `yaml:"name"`
+	Prompt   []string `yaml:"prompt"`
+	Subagent bool     `yaml:"subagent"`
+	Primary  bool     `yaml:"primary"`
+}
+
+func readRoster(dir string) (roster, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "agents.yaml"))
+	if err != nil {
+		return roster{}, fmt.Errorf("read agent roster: %w", err)
+	}
+	var spec roster
+	if err := yaml.Unmarshal(data, &spec); err != nil {
+		return roster{}, fmt.Errorf("parse agent roster: %w", err)
+	}
+	return spec, nil
+}
+
+// CheckSubagent verifies that name exists in the roster and is marked subagent: true.
+func CheckSubagent(dir, name string) error {
+	spec, err := readRoster(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range spec.Agents {
+		if entry.Name != name {
+			continue
+		}
+		if !entry.Subagent {
+			return fmt.Errorf("%w: %q", ErrNotSubagent, name)
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: %q", ErrUnknownAgent, name)
 }
 
 // LoadAgentPrompt returns the composed system prompt for name from
@@ -58,13 +93,9 @@ type rosterAgent struct {
 // non-empty, and within bounds. Parts are plain Markdown joined with blank
 // lines; no template expansion is applied.
 func LoadAgentPrompt(dir, name string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "agents.yaml"))
+	spec, err := readRoster(dir)
 	if err != nil {
-		return "", fmt.Errorf("read agent roster: %w", err)
-	}
-	var spec roster
-	if err := yaml.Unmarshal(data, &spec); err != nil {
-		return "", fmt.Errorf("parse agent roster: %w", err)
+		return "", err
 	}
 	for _, entry := range spec.Agents {
 		if entry.Name != name {

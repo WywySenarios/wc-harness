@@ -241,3 +241,28 @@ func TestRenderSystemPromptTooLarge(t *testing.T) {
 		t.Fatalf("RenderSystemPrompt = %v, want a size error", err)
 	}
 }
+
+func TestCheckSubagent(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "agents.yaml", `agents:
+  - name: reviewer
+    subagent: true
+    primary: true
+    prompt:
+      - reviewer.md
+  - name: scribe
+    subagent: false
+    primary: true
+    prompt:
+      - scribe.md
+`)
+	if err := agent.CheckSubagent(dir, "reviewer"); err != nil {
+		t.Fatalf("CheckSubagent(reviewer): %v", err)
+	}
+	if err := agent.CheckSubagent(dir, "scribe"); !errors.Is(err, agent.ErrNotSubagent) {
+		t.Fatalf("CheckSubagent(scribe) = %v, want ErrNotSubagent", err)
+	}
+	if err := agent.CheckSubagent(dir, "ex-missing"); !errors.Is(err, agent.ErrUnknownAgent) {
+		t.Fatalf("CheckSubagent(ex-missing) = %v, want ErrUnknownAgent", err)
+	}
+}

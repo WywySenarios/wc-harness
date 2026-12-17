@@ -24,6 +24,7 @@ import (
 	"github.com/WywySenarios/wc-harness/src/mcp"
 	"github.com/WywySenarios/wc-harness/src/projects"
 	"github.com/WywySenarios/wc-harness/src/store"
+	"github.com/WywySenarios/wc-harness/src/task"
 	"github.com/WywySenarios/wc-harness/src/tools"
 	wclog "github.com/WywySenarios/wc-log/log"
 )
@@ -60,6 +61,7 @@ func run() int {
 	envPath := flag.String("env", ".env", "dotenv file with WC_LLM_* settings")
 	toolsDir := flag.String("tools", "tools", "staged tool tree (binaries + manifests/)")
 	maxTurns := flag.Int("max-turns", 10, "maximum model turns before aborting")
+	maxConcurrency := flag.Int("max-concurrency", 2, "maximum sessions run concurrently per worker pod")
 	fuseSocket := flag.String("fuse-socket", "", "wc-fuse control socket; enables a FUSE workspace when set")
 	projectsDir := flag.String("projects-dir", "", "project roster directory (projects.yaml name -> host root map)")
 	sessionID := flag.String("session", "", "run exactly this session and exit; empty starts the worker loop")
@@ -90,6 +92,10 @@ func run() int {
 	}
 	if *maxTurns < 1 {
 		stderr("wc-harness: -max-turns must be at least 1\n")
+		return 2
+	}
+	if *maxConcurrency < 1 {
+		stderr("wc-harness: -max-concurrency must be at least 1\n")
 		return 2
 	}
 	if *fuseSocket != "" && *projectsDir == "" {
@@ -158,21 +164,10 @@ func run() int {
 	defer cancelRoot()
 
 	stopCh := make(chan struct{})
-	var runMu sync.Mutex
-	cancelRun := func() {}
-	setRunCancel := func(cancel context.CancelFunc) {
-		runMu.Lock()
-		cancelRun = cancel
-		runMu.Unlock()
-	}
-	cancelCurrent := func() {
-		runMu.Lock()
-		cancelRun()
-		runMu.Unlock()
-	}
+	runs := newRunTracker()
 
-	// The first signal drains: stop claiming and let the in-flight session finish.
-	// The second signal cancels it. One-shot mode cancels immediately.
+	// The first signal drains: stop claiming and let the in-flight sessions finish.
+	// The second signal cancels them. One-shot mode cancels immediately.
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
@@ -181,12 +176,12 @@ func run() int {
 		close(stopCh)
 		if oneShot {
 			cancelRoot()
-			cancelCurrent()
+			runs.cancelAll()
 			return
 		}
 		<-sigCh
 		cancelRoot()
-		cancelCurrent()
+		runs.cancelAll()
 	}()
 
 	st, err := store.Open(rootCtx, store.Config{
@@ -234,11 +229,50 @@ func run() int {
 		}
 		ctx, cancel := context.WithCancel(rootCtx)
 		defer cancel()
-		setRunCancel(cancel)
+		removeRun := runs.add(cancel)
+		defer removeRun()
 		return runSession(ctx, cancel, *sessionID, opts)
 	}
 
-	return workerLoop(rootCtx, stopCh, st.ListenWake(rootCtx), opts, setRunCancel)
+	return workerLoop(rootCtx, stopCh, st.ListenWake(rootCtx), opts, *maxConcurrency, runs)
+}
+
+// runTracker keeps the cancel functions of in-flight sessions so the signal
+// handler can cancel them on shutdown.
+type runTracker struct {
+	mu      sync.Mutex
+	next    uint64
+	cancels map[uint64]context.CancelFunc
+}
+
+func newRunTracker() *runTracker {
+	return &runTracker{cancels: make(map[uint64]context.CancelFunc)}
+}
+
+// add registers cancel and returns a function that unregisters it.
+func (t *runTracker) add(cancel context.CancelFunc) func() {
+	t.mu.Lock()
+	id := t.next
+	t.next++
+	t.cancels[id] = cancel
+	t.mu.Unlock()
+	return func() {
+		t.mu.Lock()
+		delete(t.cancels, id)
+		t.mu.Unlock()
+	}
+}
+
+func (t *runTracker) cancelAll() {
+	t.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(t.cancels))
+	for _, cancel := range t.cancels {
+		cancels = append(cancels, cancel)
+	}
+	t.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // openTelemetry builds the wc-log logger. It returns (nil, nil) when no OTLP
@@ -255,61 +289,109 @@ func openTelemetry(cfg config.Config) (*wclog.Logger, error) {
 	})
 }
 
-// workerLoop claims sessions until the pod is asked to stop.
-func workerLoop(ctx context.Context, stopCh <-chan struct{}, wake <-chan struct{}, opts sessionOptions, register func(context.CancelFunc)) int {
+// workerLoop claims sessions until the pod is asked to stop. It runs up to
+// maxConcurrency sessions at once so a parent waiting in the task tool does not
+// block its own pod from claiming the child session.
+func workerLoop(ctx context.Context, stopCh <-chan struct{}, wake <-chan struct{}, opts sessionOptions, maxConcurrency int, runs *runTracker) int {
+	if maxConcurrency < 1 {
+		maxConcurrency = 1
+	}
+	sem := make(chan struct{}, maxConcurrency)
+	done := make(chan struct{}, 1)
+	notifyDone := func() {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	var wg sync.WaitGroup
+	stop := func() int {
+		wg.Wait()
+		return 0
+	}
+
 	delay := time.Second
+	wait := func() (bool, bool) {
+		waitFor := delay + time.Duration(rand.Int64N(int64(time.Second)))
+		if waitFor > 5*time.Second {
+			waitFor = 5 * time.Second
+		}
+		timer := time.NewTimer(waitFor)
+		defer func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}()
+		select {
+		case <-stopCh:
+			return false, false
+		case <-ctx.Done():
+			return false, false
+		case <-wake:
+			return true, true
+		case <-done:
+			return true, true
+		case <-timer.C:
+			return false, true
+		}
+	}
+
 	for {
 		select {
 		case <-stopCh:
-			return 0
+			return stop()
 		case <-ctx.Done():
-			return 0
+			return stop()
 		default:
 		}
 
 		if err := opts.store.ReapExpired(ctx); err != nil {
 			opts.console.Error(err.Error())
 		}
+
+		select {
+		case sem <- struct{}{}:
+		default:
+			// All slots are busy; wait for a run to finish before claiming more.
+			if keep, _ := wait(); !keep {
+				return stop()
+			}
+			continue
+		}
+
 		id, ok, err := opts.store.ClaimNext(ctx, opts.workerID, opts.cfg.Model)
 		if err != nil {
 			opts.console.Error(err.Error())
 			ok = false
 		}
 		if ok {
-			runCtx, cancel := context.WithCancel(ctx)
-			register(cancel)
-			code := runSession(runCtx, cancel, id, opts)
-			cancel()
-			register(func() {})
-			if code != 0 {
-				stderr("wc-harness: session %s exited with %d\n", id, code)
-			}
 			delay = time.Second
+			wg.Add(1)
+			go func(id string) {
+				defer wg.Done()
+				defer func() {
+					<-sem
+					notifyDone()
+				}()
+				runCtx, cancel := context.WithCancel(ctx)
+				removeRun := runs.add(cancel)
+				defer removeRun()
+				code := runSession(runCtx, cancel, id, opts)
+				cancel()
+				if code != 0 {
+					stderr("wc-harness: session %s exited with %d\n", id, code)
+				}
+			}(id)
 			continue
 		}
+		<-sem
 
-		wait := delay + time.Duration(rand.Int64N(int64(time.Second)))
-		if wait > 5*time.Second {
-			wait = 5 * time.Second
-		}
-		timer := time.NewTimer(wait)
-		woken := false
-		select {
-		case <-stopCh:
-			timer.Stop()
-			return 0
-		case <-ctx.Done():
-			timer.Stop()
-			return 0
-		case <-wake:
-			woken = true
-		case <-timer.C:
-		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
+		woken, alive := wait()
+		if !alive {
+			return stop()
 		}
 		if woken {
 			delay = time.Second
@@ -341,6 +423,10 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 	agentName, err := o.store.SessionAgent(ctx, session)
 	if err != nil {
 		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read session agent: %w", err))
+	}
+	source, err := o.store.SessionSource(ctx, session)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read session source: %w", err))
 	}
 	dbEmitter.SetAgent(agentName)
 	systemPrompt, err := agent.LoadAgentPrompt(o.agentsDir, agentName)
@@ -389,6 +475,19 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 	}
 
 	registry := o.registry
+	if source == "manual" {
+		taskTool := task.Tool(task.Config{
+			ParentSessionID: session,
+			AgentsDir:       o.agentsDir,
+			Store:           o.store,
+			CallEventID:     dbEmitter.CallEventID,
+		})
+		merged, err := tools.New(registry, taskTool)
+		if err != nil {
+			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("register task tool: %w", err))
+		}
+		registry = merged
+	}
 	if o.mcpConfig != nil && len(o.mcpConfig.Servers) > 0 {
 		report := func(result mcp.Report) {
 			recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -414,7 +513,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		}
 		defer func() { _ = closer.Close() }()
 		if len(mcpTools) > 0 {
-			merged, err := tools.New(o.registry, mcpTools...)
+			merged, err := tools.New(registry, mcpTools...)
 			if err != nil {
 				return fail(emitter, o.store, session, o.workerID, "failed", 1, err)
 			}
@@ -423,7 +522,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		}
 	}
 
-	stderr("==> session=%s agent=%s model=%s workspace=%s tools=%d\n", session, agentName, o.cfg.Model, absWorkspace, registry.Len())
+	stderr("==> session=%s agent=%s source=%s model=%s workspace=%s tools=%d\n", session, agentName, source, o.cfg.Model, absWorkspace, registry.Len())
 
 	runner := &agent.Agent{
 		Client: &llm.Client{

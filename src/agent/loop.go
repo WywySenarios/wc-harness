@@ -115,6 +115,7 @@ func (a *Agent) execute(ctx context.Context, call llm.ToolCall) (string, error) 
 	defer func() {
 		a.finishToolSpan(ctx, span, call, started, exitCode, outputLen, truncated, runErr)
 	}()
+	ctx = tools.WithCallID(ctx, call.ID)
 
 	tool, ok := a.Tools.Lookup(call.Function.Name)
 	if !ok {

@@ -258,3 +258,17 @@ func (c *capBuffer) Write(p []byte) (int, error) {
 	}
 	return c.buf.Write(p)
 }
+
+type callIDKey struct{}
+
+// WithCallID records the provider tool-call id on ctx so in-process tools can
+// correlate with persisted tool_call events.
+func WithCallID(ctx context.Context, callID string) context.Context {
+	return context.WithValue(ctx, callIDKey{}, callID)
+}
+
+// CallIDFromContext returns the provider tool-call id recorded by WithCallID.
+func CallIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(callIDKey{}).(string)
+	return id
+}

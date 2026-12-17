@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -650,5 +651,162 @@ func TestRecordMCP(t *testing.T) {
 
 	if _, err := pool.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, id); err != nil {
 		t.Fatalf("delete session: %v", err)
+	}
+}
+
+func seedParentCall(t *testing.T, pool *pgxpool.Pool, ctx context.Context, parentID string) int64 {
+	t.Helper()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, parentID,
+	); err != nil {
+		t.Fatalf("seed parent session: %v", err)
+	}
+	var eventID int64
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO events (session_id, seq, type) VALUES ($1, 0, 'tool_call') RETURNING id`, parentID,
+	).Scan(&eventID); err != nil {
+		t.Fatalf("seed tool call event: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO event_tool_call (event_id, event_type, call_id, name, arguments)
+		 VALUES ($1, 'tool_call', 'ex_call', 'task', '{}')`, eventID,
+	); err != nil {
+		t.Fatalf("seed tool call: %v", err)
+	}
+	return eventID
+}
+
+func TestCreateSubagentAndWaitSessionDone(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	parent := prefix + "-parent"
+	callEventID := seedParentCall(t, pool, ctx, parent)
+
+	child, err := st.CreateSubagent(ctx, parent, callEventID, "reviewer", "ex-subagent prompt", "fuse-test-project")
+	if err != nil {
+		t.Fatalf("CreateSubagent: %v", err)
+	}
+	var (
+		source, status, agent, project, parentID, body string
+		parentCall                                     int64
+	)
+	if err := pool.QueryRow(ctx,
+		`SELECT source, status, agent, project, parent_session_id, parent_tool_call_id
+		   FROM sessions WHERE id = $1`, child,
+	).Scan(&source, &status, &agent, &project, &parentID, &parentCall); err != nil {
+		t.Fatalf("read child: %v", err)
+	}
+	if source != "subagent" || status != "pending" || agent != "reviewer" || project != "fuse-test-project" || parentID != parent || parentCall != callEventID {
+		t.Fatalf("child = %q/%q/%q/%q/%q/%d, want subagent/pending/reviewer/fuse-test-project/%s/%d",
+			source, status, agent, project, parentID, parentCall, parent, callEventID)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT text FROM event_feed WHERE session_id = $1 AND seq = 0 AND type = 'user_message'`, child,
+	).Scan(&body); err != nil {
+		t.Fatalf("read child message: %v", err)
+	}
+	if body != "ex-subagent prompt" {
+		t.Fatalf("child prompt = %q, want ex-subagent prompt", body)
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelWait()
+	statusCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		got, err := st.WaitSessionDone(waitCtx, child)
+		if err != nil {
+			errCh <- err
+			return
+		}
+		statusCh <- got
+	}()
+	// Give LISTEN time to register before the completion trigger fires.
+	time.Sleep(300 * time.Millisecond)
+
+	if claimed, err := st.ClaimSession(ctx, child, "ex-model", "worker-b"); err != nil || !claimed {
+		t.Fatalf("ClaimSession(child) = %v/%v, want true", claimed, err)
+	}
+	if _, err := st.AppendEvent(ctx, child, 1, store.Event{Type: "assistant_message", Text: "ex-answer"}); err != nil {
+		t.Fatalf("append answer: %v", err)
+	}
+	if _, err := st.AppendEvent(ctx, child, 2, store.Event{Type: "turn_end", Reason: "answer"}); err != nil {
+		t.Fatalf("append turn end: %v", err)
+	}
+	if err := st.FinishTurn(ctx, child, "worker-b", "answer"); err != nil {
+		t.Fatalf("FinishTurn: %v", err)
+	}
+
+	select {
+	case err := <-errCh:
+		t.Fatalf("WaitSessionDone: %v", err)
+	case got := <-statusCh:
+		if got != "idle" {
+			t.Fatalf("WaitSessionDone = %q, want idle", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitSessionDone did not return after completion notify")
+	}
+
+	result, err := st.SubagentResult(ctx, child)
+	if err != nil {
+		t.Fatalf("SubagentResult: %v", err)
+	}
+	if result.Message != "ex-answer" || result.Reason != "answer" || result.Error != "" {
+		t.Fatalf("SubagentResult = %+v, want ex-answer/answer/empty", result)
+	}
+}
+
+func TestCreateSubagentRejectsNestingAndForeignCall(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	parent := prefix + "-parent"
+	other := prefix + "-other"
+	callEventID := seedParentCall(t, pool, ctx, parent)
+	otherCallEventID := seedParentCall(t, pool, ctx, other)
+
+	if _, err := st.CreateSubagent(ctx, parent, otherCallEventID, "reviewer", "ex-prompt", "fuse-test-project"); err == nil {
+		t.Fatal("CreateSubagent with foreign call event = nil, want error")
+	}
+
+	child, err := st.CreateSubagent(ctx, parent, callEventID, "reviewer", "ex-prompt", "fuse-test-project")
+	if err != nil {
+		t.Fatalf("CreateSubagent: %v", err)
+	}
+	if got, err := st.SessionSource(ctx, child); err != nil || got != "subagent" {
+		t.Fatalf("SessionSource(child) = %q/%v, want subagent", got, err)
+	}
+	if got, err := st.SessionSource(ctx, parent); err != nil || got != "manual" {
+		t.Fatalf("SessionSource(parent) = %q/%v, want manual", got, err)
+	}
+
+	var childCall int64
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO events (session_id, seq, type) VALUES ($1, 1, 'tool_call') RETURNING id`, child,
+	).Scan(&childCall); err != nil {
+		t.Fatalf("seed child call event: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO event_tool_call (event_id, event_type, call_id, name, arguments)
+		 VALUES ($1, 'tool_call', 'ex_child_call', 'task', '{}')`, childCall,
+	); err != nil {
+		t.Fatalf("seed child call: %v", err)
+	}
+	if _, err := st.CreateSubagent(ctx, child, childCall, "reviewer", "ex-prompt", "fuse-test-project"); !errors.Is(err, store.ErrSubagentNesting) {
+		t.Fatalf("nested CreateSubagent = %v, want ErrSubagentNesting", err)
+	}
+}
+
+func TestSessionSourceConstraint(t *testing.T) {
+	_, pool, prefix, ctx := testDB(t)
+	id := prefix + "-parity"
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id,
+	); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET source = 'subagent' WHERE id = $1`, id); err == nil {
+		t.Error("subagent without parents = nil, want parity constraint error")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE sessions SET source = 'other' WHERE id = $1`, id); err == nil {
+		t.Error("invalid source = nil, want check constraint error")
 	}
 }

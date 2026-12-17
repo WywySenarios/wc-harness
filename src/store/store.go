@@ -3,6 +3,8 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,9 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrSubagentNesting reports an attempt to spawn a subagent from a subagent.
+var ErrSubagentNesting = errors.New("subagents cannot invoke subagents")
 
 // Config is one Postgres connection target.
 type Config struct {
@@ -169,6 +174,196 @@ func (s *Store) SessionProject(ctx context.Context, id string) (string, error) {
 		return "", fmt.Errorf("session project: %w", err)
 	}
 	return name, nil
+}
+
+// SessionSource returns the invocation source ('manual' or 'subagent').
+func (s *Store) SessionSource(ctx context.Context, id string) (string, error) {
+	var source string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT source FROM sessions WHERE id = $1`,
+		id,
+	).Scan(&source); err != nil {
+		return "", fmt.Errorf("session source: %w", err)
+	}
+	return source, nil
+}
+
+// newSubagentID returns a session id matching sessions_id_check.
+func newSubagentID() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate subagent id: %w", err)
+	}
+	return "sub-" + hex.EncodeToString(raw[:]), nil
+}
+
+// CreateSubagent inserts a pending child session with its first user message.
+// The child inherits the parent's project; the parent must be a manual session
+// and parentCallEventID must be a tool_call event in the parent session.
+func (s *Store) CreateSubagent(ctx context.Context, parentSessionID string, parentCallEventID int64, agent, prompt, project string) (string, error) {
+	if agent == "" || prompt == "" || project == "" {
+		return "", errors.New("subagent agent, prompt, and project are required")
+	}
+	id, err := newSubagentID()
+	if err != nil {
+		return "", err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", fmt.Errorf("create subagent: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var source string
+	if err := tx.QueryRow(ctx,
+		`SELECT source FROM sessions WHERE id = $1`,
+		parentSessionID,
+	).Scan(&source); err != nil {
+		return "", fmt.Errorf("create subagent parent: %w", err)
+	}
+	if source != "manual" {
+		return "", ErrSubagentNesting
+	}
+
+	var callInParent bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (
+		     SELECT 1 FROM event_tool_call c
+		       JOIN events e ON e.id = c.event_id
+		      WHERE c.event_id = $1 AND e.session_id = $2)`,
+		parentCallEventID, parentSessionID,
+	).Scan(&callInParent); err != nil {
+		return "", fmt.Errorf("create subagent call: %w", err)
+	}
+	if !callInParent {
+		return "", fmt.Errorf("tool call event %d does not belong to session %q", parentCallEventID, parentSessionID)
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO sessions
+		     (id, status, agent, project, source, parent_session_id, parent_tool_call_id)
+		 VALUES ($1, 'pending', $2, $3, 'subagent', $4, $5)`,
+		id, agent, project, parentSessionID, parentCallEventID,
+	); err != nil {
+		return "", fmt.Errorf("create subagent session: %w", err)
+	}
+
+	var eventID int64
+	if err := tx.QueryRow(ctx,
+		`INSERT INTO events (session_id, seq, type) VALUES ($1, 0, 'user_message') RETURNING id`,
+		id,
+	).Scan(&eventID); err != nil {
+		return "", fmt.Errorf("create subagent message: %w", err)
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO event_text (event_id, event_type, body) VALUES ($1, 'user_message', $2)`,
+		eventID, prompt,
+	); err != nil {
+		return "", fmt.Errorf("create subagent message body: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", fmt.Errorf("create subagent: %w", err)
+	}
+	return id, nil
+}
+
+// WaitSessionDone blocks until the session reaches 'idle' or 'failure' and returns that status.
+// It LISTENs for the completion trigger and polls once a second as the correctness path.
+func (s *Store) WaitSessionDone(ctx context.Context, id string) (string, error) {
+	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig.Copy())
+	if err == nil {
+		if _, err = conn.Exec(ctx, "LISTEN wc_session_done"); err != nil {
+			closeConn(conn)
+			conn = nil
+		}
+	} else {
+		conn = nil
+	}
+	defer func() {
+		if conn != nil {
+			closeConn(conn)
+		}
+	}()
+
+	poll := func() (string, bool, error) {
+		var status string
+		err := s.pool.QueryRow(ctx, `SELECT status FROM sessions WHERE id = $1`, id).Scan(&status)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, fmt.Errorf("wait session %q: not found", id)
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("wait session: %w", err)
+		}
+		return status, status == "idle" || status == "failure", nil
+	}
+
+	for {
+		status, done, err := poll()
+		if err != nil {
+			return "", err
+		}
+		if done {
+			return status, nil
+		}
+		if conn == nil {
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, time.Second)
+		_, err = conn.WaitForNotification(waitCtx)
+		timedOut := errors.Is(waitCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if err == nil || timedOut {
+			continue
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		closeConn(conn)
+		conn = nil
+	}
+}
+
+func closeConn(conn *pgx.Conn) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = conn.Close(closeCtx)
+}
+
+// SubagentResult is the final state read from a finished subagent session.
+type SubagentResult struct {
+	Message string
+	Reason  string
+	Error   string
+}
+
+// SubagentResult reads the child's last assistant message, turn_end reason,
+// and last error message.
+func (s *Store) SubagentResult(ctx context.Context, id string) (SubagentResult, error) {
+	var result SubagentResult
+	if err := s.pool.QueryRow(ctx,
+		`SELECT
+		     COALESCE((SELECT text FROM event_feed
+		                WHERE session_id = $1 AND type = 'assistant_message'
+		                ORDER BY seq DESC LIMIT 1), ''),
+		     COALESCE((SELECT turn_end_reason FROM event_feed
+		                WHERE session_id = $1 AND type = 'turn_end'
+		                ORDER BY seq DESC LIMIT 1), ''),
+		     COALESCE((SELECT message FROM event_feed
+		                WHERE session_id = $1 AND type = 'error'
+		                ORDER BY seq DESC LIMIT 1), '')`,
+		id,
+	).Scan(&result.Message, &result.Reason, &result.Error); err != nil {
+		return SubagentResult{}, fmt.Errorf("subagent result: %w", err)
+	}
+	return result, nil
 }
 
 // Heartbeat extends the lease.

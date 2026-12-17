@@ -100,3 +100,13 @@ func TestRunRejectsInvalidArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestCallIDContext(t *testing.T) {
+	ctx := WithCallID(context.Background(), "ex-call")
+	if got := CallIDFromContext(ctx); got != "ex-call" {
+		t.Fatalf("CallIDFromContext = %q, want ex-call", got)
+	}
+	if got := CallIDFromContext(context.Background()); got != "" {
+		t.Fatalf("CallIDFromContext(empty) = %q, want empty", got)
+	}
+}
