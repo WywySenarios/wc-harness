@@ -22,6 +22,7 @@ import (
 	"github.com/WywySenarios/wc-harness/src/events"
 	"github.com/WywySenarios/wc-harness/src/llm"
 	"github.com/WywySenarios/wc-harness/src/mcp"
+	"github.com/WywySenarios/wc-harness/src/plan"
 	"github.com/WywySenarios/wc-harness/src/projects"
 	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/task"
@@ -475,6 +476,14 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 	}
 
 	registry := o.registry
+	planTools, err := tools.New(registry, plan.Tools(plan.Config{
+		SessionID: session,
+		Store:     o.store,
+	})...)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("register plan tools: %w", err))
+	}
+	registry = planTools
 	if source == "manual" {
 		taskTool := task.Tool(task.Config{
 			ParentSessionID: session,

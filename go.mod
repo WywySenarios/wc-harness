@@ -3,6 +3,7 @@ module github.com/WywySenarios/wc-harness
 go 1.27.0
 
 require (
+	github.com/Oudwins/zog v0.24.0
 	github.com/WywySenarios/wc-fuse-client v0.0.0-20261126205701-ae3b3a97a027
 	github.com/WywySenarios/wc-log v0.0.0-20261213223252-58c7a39b51c7
 	github.com/jackc/pgx/v5 v5.8.0
@@ -31,6 +32,7 @@ require (
 	go.opentelemetry.io/otel/sdk v1.40.0 // indirect
 	go.opentelemetry.io/otel/sdk/log v0.16.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.9.0 // indirect
+	golang.org/x/exp v0.0.0-20240613232115-7f521ea00fb8 // indirect
 	golang.org/x/net v0.49.0 // indirect
 	golang.org/x/sync v0.19.0 // indirect
 	golang.org/x/sys v0.40.0 // indirect
