@@ -87,12 +87,11 @@ func (s *Store) Close() {
 // * true when this caller claimed the session
 // * false when the id exists but is not pending
 // * an error when the id does not exist.
-func (s *Store) ClaimSession(ctx context.Context, id, model, workerID string) (bool, error) {
+func (s *Store) ClaimSession(ctx context.Context, id, workerID string) (bool, error) {
 	var claimed string
 	err := s.pool.QueryRow(ctx,
 		`UPDATE sessions
 		    SET status = 'active',
-		        model = COALESCE(NULLIF($3, ''), model),
 		        worker_id = $2,
 		        lease_expires_at = now() + interval '90 seconds',
 		        attempts = attempts + 1,
@@ -100,7 +99,7 @@ func (s *Store) ClaimSession(ctx context.Context, id, model, workerID string) (b
 		        inactivity_reason = NULL
 		  WHERE id = $1 AND status = 'pending'
 		 RETURNING id`,
-		id, workerID, model,
+		id, workerID,
 	).Scan(&claimed)
 	if err == nil {
 		return true, nil
@@ -123,12 +122,11 @@ func (s *Store) ClaimSession(ctx context.Context, id, model, workerID string) (b
 
 // ClaimNext claims the oldest pending session, or reports that the queue is empty.
 // FOR UPDATE SKIP LOCKED lets concurrent workers take distinct rows.
-func (s *Store) ClaimNext(ctx context.Context, workerID, model string) (string, bool, error) {
+func (s *Store) ClaimNext(ctx context.Context, workerID string) (string, bool, error) {
 	var id string
 	err := s.pool.QueryRow(ctx,
 		`UPDATE sessions
 		    SET status = 'active',
-		        model = COALESCE(NULLIF($2, ''), model),
 		        worker_id = $1,
 		        lease_expires_at = now() + interval '90 seconds',
 		        attempts = attempts + 1,
@@ -141,7 +139,7 @@ func (s *Store) ClaimNext(ctx context.Context, workerID, model string) (string, 
 		         LIMIT 1
 		         FOR UPDATE SKIP LOCKED)
 		 RETURNING id`,
-		workerID, model,
+		workerID,
 	).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", false, nil
@@ -176,6 +174,30 @@ func (s *Store) SessionProject(ctx context.Context, id string) (string, error) {
 	return name, nil
 }
 
+// SessionModel returns the model name the session should use for its next turn.
+func (s *Store) SessionModel(ctx context.Context, id string) (string, error) {
+	var name string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COALESCE(model, '') FROM sessions WHERE id = $1`,
+		id,
+	).Scan(&name); err != nil {
+		return "", fmt.Errorf("session model: %w", err)
+	}
+	return name, nil
+}
+
+// SessionReasoningEffort returns the stored reasoning effort, or "" when unset.
+func (s *Store) SessionReasoningEffort(ctx context.Context, id string) (string, error) {
+	var effort string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT COALESCE(reasoning_effort, '') FROM sessions WHERE id = $1`,
+		id,
+	).Scan(&effort); err != nil {
+		return "", fmt.Errorf("session reasoning effort: %w", err)
+	}
+	return effort, nil
+}
+
 // SessionSource returns the invocation source ('manual' or 'subagent').
 func (s *Store) SessionSource(ctx context.Context, id string) (string, error) {
 	var source string
@@ -198,7 +220,7 @@ func newSubagentID() (string, error) {
 }
 
 // CreateSubagent inserts a pending child session with its first user message.
-// The child inherits the parent's project; the parent must be a manual session
+// The child inherits the parent's project and model; the parent must be a manual session
 // and parentCallEventID must be a tool_call event in the parent session.
 func (s *Store) CreateSubagent(ctx context.Context, parentSessionID string, parentCallEventID int64, agent, prompt, project string) (string, error) {
 	if agent == "" || prompt == "" || project == "" {
@@ -242,8 +264,11 @@ func (s *Store) CreateSubagent(ctx context.Context, parentSessionID string, pare
 
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO sessions
-		     (id, status, agent, project, source, parent_session_id, parent_tool_call_id)
-		 VALUES ($1, 'pending', $2, $3, 'subagent', $4, $5)`,
+		     (id, status, agent, project, source, parent_session_id,
+		      parent_tool_call_id, model, reasoning_effort)
+		 VALUES ($1, 'pending', $2, $3, 'subagent', $4, $5,
+		         (SELECT model FROM sessions WHERE id = $4),
+		         (SELECT reasoning_effort FROM sessions WHERE id = $4))`,
 		id, agent, project, parentSessionID, parentCallEventID,
 	); err != nil {
 		return "", fmt.Errorf("create subagent session: %w", err)

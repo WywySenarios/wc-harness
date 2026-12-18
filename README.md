@@ -10,7 +10,20 @@ wc-harness -tools /path/to/tools /workspace
 
 The workspace must contain `PROMPT.md`.
 
-Env vars `WC_LLM_BASE_URL`, `WC_LLM_MODEL`, and `WC_LLM_API_KEY` must be populated.
+`WC_LLM_PROVIDERS` must point at the providers file:
+
+```yaml
+providers:
+  - name: openai
+    base_url: https://api.openai.com/v1
+    api_key: <api_key>
+```
+
+Sessions store the chosen `<provider>/<model>` id in `sessions.model` and optional `sessions.reasoning_effort`.
+The harness resolves the provider and model per turn and forwards a non-empty stored reasoning effort as the request's `reasoning_effort`.
+Subagents inherit their parent session's model and reasoning effort.
+Missing, malformed, or unknown ids fail closed.
+There shall be no default model fallback.
 
 ## MCP tools
 

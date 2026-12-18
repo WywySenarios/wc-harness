@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,10 +13,7 @@ import (
 )
 
 type Config struct {
-	BaseURL          string
-	Model            string
-	APIKey           string
-	ReasoningEffort  string
+	ProvidersPath    string
 	DatabaseHost     string
 	DatabasePort     uint16
 	DatabaseName     string
@@ -34,9 +30,7 @@ type Config struct {
 // @TODO remove: POC fail-closed; target is graceful degradation. A database
 // outage must not kill an in-flight run.
 var requiredKeys = []string{
-	"WC_LLM_BASE_URL",
-	"WC_LLM_MODEL",
-	"WC_LLM_API_KEY",
+	"WC_LLM_PROVIDERS",
 	"DATABASE_HOST",
 	"DATABASE_PORT",
 	"DATABASE_NAME",
@@ -46,7 +40,6 @@ var requiredKeys = []string{
 
 var (
 	ErrMissingKeys         = errors.New("missing required key(s)")
-	ErrInvalidBaseURL      = errors.New("WC_LLM_BASE_URL must be an absolute http(s) URL")
 	ErrInvalidDatabasePort = errors.New("DATABASE_PORT must be an integer between 1 and 65535")
 	ErrInvalidDotenv       = errors.New("invalid dotenv")
 )
@@ -78,14 +71,6 @@ func Load(path string) (Config, error) {
 		return Config{}, fmt.Errorf("%w: %s (checked %s and the environment)", ErrMissingKeys, strings.Join(missing, ", "), path)
 	}
 
-	baseURL := strings.TrimRight(get("WC_LLM_BASE_URL"), "/")
-	// Accept the full chat-completions endpoint as well as the API base.
-	baseURL = strings.TrimSuffix(baseURL, "/chat/completions")
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return Config{}, ErrInvalidBaseURL
-	}
-
 	port, err := strconv.Atoi(get("DATABASE_PORT"))
 	if err != nil || port < 1 || port > 65535 {
 		return Config{}, ErrInvalidDatabasePort
@@ -97,10 +82,7 @@ func Load(path string) (Config, error) {
 	}
 
 	return Config{
-		BaseURL:          baseURL,
-		Model:            get("WC_LLM_MODEL"),
-		APIKey:           get("WC_LLM_API_KEY"),
-		ReasoningEffort:  get("WC_LLM_REASONING_EFFORT"),
+		ProvidersPath:    get("WC_LLM_PROVIDERS"),
 		DatabaseHost:     get("DATABASE_HOST"),
 		DatabasePort:     uint16(port),
 		DatabaseName:     get("DATABASE_NAME"),

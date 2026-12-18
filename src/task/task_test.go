@@ -217,7 +217,7 @@ func TestTaskRunsSubagentSession(t *testing.T) {
 	if childID == "" {
 		t.Fatal("child session was not created")
 	}
-	if claimed, err := st.ClaimSession(ctx, childID, "ex-model", "worker-b"); err != nil || !claimed {
+	if claimed, err := st.ClaimSession(ctx, childID, "worker-b"); err != nil || !claimed {
 		t.Fatalf("ClaimSession(child) = %v/%v", claimed, err)
 	}
 	if _, err := st.AppendEvent(ctx, childID, 1, store.Event{Type: "assistant_message", Text: "ex-child-answer"}); err != nil {

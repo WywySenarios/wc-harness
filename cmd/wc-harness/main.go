@@ -24,6 +24,7 @@ import (
 	"github.com/WywySenarios/wc-harness/src/mcp"
 	"github.com/WywySenarios/wc-harness/src/plan"
 	"github.com/WywySenarios/wc-harness/src/projects"
+	"github.com/WywySenarios/wc-harness/src/providers"
 	"github.com/WywySenarios/wc-harness/src/store"
 	"github.com/WywySenarios/wc-harness/src/task"
 	"github.com/WywySenarios/wc-harness/src/tools"
@@ -32,19 +33,20 @@ import (
 
 // sessionOptions is the state shared by every session a worker runs.
 type sessionOptions struct {
-	workspace     string
-	promptPath    string
-	agentsDir     string
-	maxTurns      int
-	fuseSocket    string
-	projectRoster *projects.Roster
-	cfg           config.Config
-	registry      *tools.Registry
-	mcpConfig     *mcp.Config
-	store         *store.Store
-	console       events.Emitter
-	logger        *wclog.Logger
-	workerID      string
+	workspace       string
+	promptPath      string
+	agentsDir       string
+	maxTurns        int
+	fuseSocket      string
+	projectRoster   *projects.Roster
+	cfg             config.Config
+	providersConfig *providers.Config
+	registry        *tools.Registry
+	mcpConfig       *mcp.Config
+	store           *store.Store
+	console         events.Emitter
+	logger          *wclog.Logger
+	workerID        string
 }
 
 func main() {
@@ -59,7 +61,7 @@ func stderr(format string, args ...any) {
 }
 
 func run() int {
-	envPath := flag.String("env", ".env", "dotenv file with WC_LLM_* settings")
+	envPath := flag.String("env", ".env", "dotenv file with WC_* settings")
 	toolsDir := flag.String("tools", "tools", "staged tool tree (binaries + manifests/)")
 	maxTurns := flag.Int("max-turns", 10, "maximum model turns before aborting")
 	maxConcurrency := flag.Int("max-concurrency", 2, "maximum sessions run concurrently per worker pod")
@@ -135,6 +137,12 @@ func run() int {
 		console.TurnEnd("failed")
 		return 1
 	}
+	providerConfig, err := providers.Load(cfg.ProvidersPath)
+	if err != nil {
+		console.Error(err.Error())
+		console.TurnEnd("failed")
+		return 1
+	}
 	registry, err := tools.Load(*toolsDir)
 	if err != nil {
 		console.Error(err.Error())
@@ -201,23 +209,24 @@ func run() int {
 	defer st.Close()
 
 	opts := sessionOptions{
-		workspace:     workspace,
-		promptPath:    *promptPath,
-		agentsDir:     *agentsDir,
-		maxTurns:      *maxTurns,
-		fuseSocket:    *fuseSocket,
-		projectRoster: projectRoster,
-		cfg:           cfg,
-		registry:      registry,
-		mcpConfig:     mcpConfig,
-		store:         st,
-		console:       console,
-		logger:        logger,
-		workerID:      worker,
+		workspace:       workspace,
+		promptPath:      *promptPath,
+		agentsDir:       *agentsDir,
+		maxTurns:        *maxTurns,
+		fuseSocket:      *fuseSocket,
+		projectRoster:   projectRoster,
+		cfg:             cfg,
+		providersConfig: providerConfig,
+		registry:        registry,
+		mcpConfig:       mcpConfig,
+		store:           st,
+		console:         console,
+		logger:          logger,
+		workerID:        worker,
 	}
 
 	if oneShot {
-		claimed, err := st.ClaimSession(rootCtx, *sessionID, cfg.Model, worker)
+		claimed, err := st.ClaimSession(rootCtx, *sessionID, worker)
 		if err != nil {
 			// @TODO remove: POC fail-closed; target is graceful degradation.
 			console.Error(err.Error())
@@ -363,7 +372,7 @@ func workerLoop(ctx context.Context, stopCh <-chan struct{}, wake <-chan struct{
 			continue
 		}
 
-		id, ok, err := opts.store.ClaimNext(ctx, opts.workerID, opts.cfg.Model)
+		id, ok, err := opts.store.ClaimNext(ctx, opts.workerID)
 		if err != nil {
 			opts.console.Error(err.Error())
 			ok = false
@@ -410,11 +419,24 @@ func workerLoop(ctx context.Context, stopCh <-chan struct{}, wake <-chan struct{
 func runSession(ctx context.Context, cancel context.CancelFunc, session string, o sessionOptions) int {
 	dbEmitter := store.NewEmitter(context.WithoutCancel(ctx), o.store, session)
 	emitter := events.Multi(o.console, dbEmitter)
-	emitter.SessionStart(session, o.cfg.Model)
 
 	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
 	defer stopHeartbeat()
 	go heartbeat(heartbeatCtx, o.store, session, o.workerID, cancel)
+
+	modelName, err := o.store.SessionModel(ctx, session)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read session model: %w", err))
+	}
+	selection, err := o.providersConfig.Resolve(modelName)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("resolve model: %w", err))
+	}
+	reasoningEffort, err := o.store.SessionReasoningEffort(ctx, session)
+	if err != nil {
+		return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("read session reasoning effort: %w", err))
+	}
+	emitter.SessionStart(session, selection.ID)
 
 	absWorkspace, err := filepath.Abs(o.workspace)
 	if err != nil {
@@ -531,14 +553,14 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		}
 	}
 
-	stderr("==> session=%s agent=%s source=%s model=%s workspace=%s tools=%d\n", session, agentName, source, o.cfg.Model, absWorkspace, registry.Len())
+	stderr("==> session=%s agent=%s source=%s model=%s workspace=%s tools=%d\n", session, agentName, source, selection.ID, absWorkspace, registry.Len())
 
 	runner := &agent.Agent{
 		Client: &llm.Client{
-			BaseURL:         o.cfg.BaseURL,
-			APIKey:          o.cfg.APIKey,
-			Model:           o.cfg.Model,
-			ReasoningEffort: o.cfg.ReasoningEffort,
+			BaseURL:         selection.BaseURL,
+			APIKey:          selection.APIKey,
+			Model:           selection.Model,
+			ReasoningEffort: reasoningEffort,
 		},
 		Tools:        registry,
 		Workspace:    absWorkspace,

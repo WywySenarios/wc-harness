@@ -85,10 +85,10 @@ func TestStoreSessionLifecycle(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	id := prefix + "-life"
 
-	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project, model, reasoning_effort) VALUES ($1, 'pending', 'fuse-test-project', 'ex-model', 'none')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a")
+	claimed, err := st.ClaimSession(ctx, id, "worker-a")
 	if err != nil {
 		t.Fatalf("ClaimSession: %v", err)
 	}
@@ -107,6 +107,12 @@ func TestStoreSessionLifecycle(t *testing.T) {
 	}
 	if model != "ex-model" {
 		t.Errorf("model = %q, want ex-model", model)
+	}
+	if got, err := st.SessionModel(ctx, id); err != nil || got != "ex-model" {
+		t.Errorf("SessionModel = %q/%v, want ex-model/nil", got, err)
+	}
+	if got, err := st.SessionReasoningEffort(ctx, id); err != nil || got != "none" {
+		t.Errorf("SessionReasoningEffort = %q/%v, want none/nil", got, err)
 	}
 	if worker != "worker-a" || !leaseSet {
 		t.Errorf("worker/lease = %q/%v, want worker-a/true", worker, leaseSet)
@@ -174,7 +180,7 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil {
+	if claimed, err := st.ClaimSession(ctx, id, "worker-a"); err != nil {
 		t.Fatalf("ClaimSession: %v", err)
 	} else if !claimed {
 		t.Fatal("ClaimSession = false, want true")
@@ -258,7 +264,7 @@ func TestClaimNextOrdersAndSkipsLocked(t *testing.T) {
 		t.Fatalf("lock first: %v", err)
 	}
 
-	id, ok, err := st.ClaimNext(ctx, "worker-a", "ex-model")
+	id, ok, err := st.ClaimNext(ctx, "worker-a")
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatalf("ClaimNext: %v", err)
@@ -272,7 +278,7 @@ func TestClaimNextOrdersAndSkipsLocked(t *testing.T) {
 		t.Fatalf("commit: %v", err)
 	}
 
-	id, ok, err = st.ClaimNext(ctx, "worker-a", "ex-model")
+	id, ok, err = st.ClaimNext(ctx, "worker-a")
 	if err != nil {
 		t.Fatalf("ClaimNext: %v", err)
 	}
@@ -280,7 +286,7 @@ func TestClaimNextOrdersAndSkipsLocked(t *testing.T) {
 		t.Fatalf("ClaimNext = %q/%v, want %q/true", id, ok, first)
 	}
 
-	if _, ok, err := st.ClaimNext(ctx, "worker-a", "ex-model"); err != nil {
+	if _, ok, err := st.ClaimNext(ctx, "worker-a"); err != nil {
 		t.Fatalf("ClaimNext: %v", err)
 	} else if ok {
 		t.Fatal("ClaimNext found a row, want empty queue")
@@ -294,7 +300,7 @@ func TestHeartbeatDetectsLostLease(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
+	if claimed, err := st.ClaimSession(ctx, id, "worker-a"); err != nil || !claimed {
 		t.Fatalf("ClaimSession = %v/%v, want true", claimed, err)
 	}
 
@@ -322,7 +328,7 @@ func TestReapExpiredRequeuesThenFails(t *testing.T) {
 	}
 
 	for attempt := 1; attempt <= 3; attempt++ {
-		got, claimed, err := st.ClaimNext(ctx, "worker-a", "ex-model")
+		got, claimed, err := st.ClaimNext(ctx, "worker-a")
 		if err != nil {
 			t.Fatalf("attempt %d ClaimNext: %v", attempt, err)
 		}
@@ -415,7 +421,7 @@ func TestEmitterSeedsSeqAfterPriorEvents(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
+	if claimed, err := st.ClaimSession(ctx, id, "worker-a"); err != nil || !claimed {
 		t.Fatalf("ClaimSession = %v/%v, want true", claimed, err)
 	}
 	if _, err := st.AppendEvent(ctx, id, 0, store.Event{Type: "user_message", Text: "ex-question"}); err != nil {
@@ -568,7 +574,7 @@ func TestLoadConversationCollapsesTurns(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
 		t.Fatalf("seed session: %v", err)
 	}
-	if claimed, err := st.ClaimSession(ctx, id, "ex-model", "worker-a"); err != nil || !claimed {
+	if claimed, err := st.ClaimSession(ctx, id, "worker-a"); err != nil || !claimed {
 		t.Fatalf("ClaimSession = %v/%v, want true", claimed, err)
 	}
 
@@ -657,7 +663,7 @@ func TestRecordMCP(t *testing.T) {
 func seedParentCall(t *testing.T, pool *pgxpool.Pool, ctx context.Context, parentID string) int64 {
 	t.Helper()
 	if _, err := pool.Exec(ctx,
-		`INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, parentID,
+		`INSERT INTO sessions (id, status, project, model, reasoning_effort) VALUES ($1, 'pending', 'fuse-test-project', 'ex-parent-model', 'none')`, parentID,
 	); err != nil {
 		t.Fatalf("seed parent session: %v", err)
 	}
@@ -686,18 +692,18 @@ func TestCreateSubagentAndWaitSessionDone(t *testing.T) {
 		t.Fatalf("CreateSubagent: %v", err)
 	}
 	var (
-		source, status, agent, project, parentID, body string
-		parentCall                                     int64
+		source, status, agent, project, parentID, body, model, effort string
+		parentCall                                                    int64
 	)
 	if err := pool.QueryRow(ctx,
-		`SELECT source, status, agent, project, parent_session_id, parent_tool_call_id
+		`SELECT source, status, agent, project, parent_session_id, parent_tool_call_id, model, reasoning_effort
 		   FROM sessions WHERE id = $1`, child,
-	).Scan(&source, &status, &agent, &project, &parentID, &parentCall); err != nil {
+	).Scan(&source, &status, &agent, &project, &parentID, &parentCall, &model, &effort); err != nil {
 		t.Fatalf("read child: %v", err)
 	}
-	if source != "subagent" || status != "pending" || agent != "reviewer" || project != "fuse-test-project" || parentID != parent || parentCall != callEventID {
-		t.Fatalf("child = %q/%q/%q/%q/%q/%d, want subagent/pending/reviewer/fuse-test-project/%s/%d",
-			source, status, agent, project, parentID, parentCall, parent, callEventID)
+	if source != "subagent" || status != "pending" || agent != "reviewer" || project != "fuse-test-project" || parentID != parent || parentCall != callEventID || model != "ex-parent-model" || effort != "none" {
+		t.Fatalf("child = %q/%q/%q/%q/%q/%d/%q/%q, want subagent/pending/reviewer/fuse-test-project/%s/%d/ex-parent-model/none",
+			source, status, agent, project, parentID, parentCall, model, effort, parent, callEventID)
 	}
 	if err := pool.QueryRow(ctx,
 		`SELECT text FROM event_feed WHERE session_id = $1 AND seq = 0 AND type = 'user_message'`, child,
@@ -723,7 +729,7 @@ func TestCreateSubagentAndWaitSessionDone(t *testing.T) {
 	// Give LISTEN time to register before the completion trigger fires.
 	time.Sleep(300 * time.Millisecond)
 
-	if claimed, err := st.ClaimSession(ctx, child, "ex-model", "worker-b"); err != nil || !claimed {
+	if claimed, err := st.ClaimSession(ctx, child, "worker-b"); err != nil || !claimed {
 		t.Fatalf("ClaimSession(child) = %v/%v, want true", claimed, err)
 	}
 	if _, err := st.AppendEvent(ctx, child, 1, store.Event{Type: "assistant_message", Text: "ex-answer"}); err != nil {
