@@ -571,6 +571,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 		Events:       emitter,
 		Logger:       o.logger,
 		SessionID:    session,
+		Model:        selection.Model,
 	}
 	if err := runner.Run(ctx, messages); err != nil {
 		reason := "failed"

@@ -241,6 +241,46 @@ func TestEmitterPersistsRecords(t *testing.T) {
 	}
 }
 
+func TestEmitterPersistsUsage(t *testing.T) {
+	st, pool, prefix, ctx := testDB(t)
+	id := prefix + "-usage"
+
+	if _, err := pool.Exec(ctx, `INSERT INTO sessions (id, status, project) VALUES ($1, 'pending', 'fuse-test-project')`, id); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	emitter := store.NewEmitter(context.WithoutCancel(ctx), st, id)
+	cached := 2
+	emitter.Usage("ex-model", 12, 5, &cached, nil)
+	if err := emitter.Err(); err != nil {
+		t.Fatalf("Err: %v", err)
+	}
+
+	var (
+		model            *string
+		prompt, complete int
+		gotCached        *int
+		reasoning        *int
+	)
+	if err := pool.QueryRow(ctx,
+		`SELECT usage_model, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens
+		   FROM event_feed WHERE session_id = $1 AND type = 'usage'`, id,
+	).Scan(&model, &prompt, &complete, &gotCached, &reasoning); err != nil {
+		t.Fatalf("read usage event: %v", err)
+	}
+	if model == nil || *model != "ex-model" {
+		t.Errorf("model = %v, want ex-model", model)
+	}
+	if prompt != 12 || complete != 5 {
+		t.Errorf("tokens = %d/%d, want 12/5", prompt, complete)
+	}
+	if gotCached == nil || *gotCached != 2 {
+		t.Errorf("cached_tokens = %v, want 2", gotCached)
+	}
+	if reasoning != nil {
+		t.Errorf("reasoning_tokens = %d, want NULL", *reasoning)
+	}
+}
+
 func TestClaimNextOrdersAndSkipsLocked(t *testing.T) {
 	st, pool, prefix, ctx := testDB(t)
 	first := prefix + "-first"

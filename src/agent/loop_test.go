@@ -14,19 +14,23 @@ import (
 // fakeClient records the conversation and answers with one configured message.
 type fakeClient struct {
 	message  llm.Message
+	usage    *llm.Usage
 	messages []llm.Message
 }
 
-func (f *fakeClient) Stream(_ context.Context, messages []llm.Message, _ []llm.Tool, onText func(string)) (llm.Message, error) {
+func (f *fakeClient) Stream(_ context.Context, messages []llm.Message, _ []llm.Tool, onText func(string)) (llm.Message, *llm.Usage, error) {
 	f.messages = append(f.messages, messages...)
 	onText(f.message.Content)
-	return f.message, nil
+	return f.message, f.usage, nil
 }
 
 // emitted is one recorded emitter call.
 type emitted struct {
-	method string
-	text   string
+	method           string
+	text             string
+	model            string
+	promptTokens     int
+	completionTokens int
 }
 
 // fakeEmitter records the events the agent emits.
@@ -51,6 +55,15 @@ func (f *fakeEmitter) ToolResult(string, string, time.Time, int, int64, string, 
 func (f *fakeEmitter) Error(string) {}
 
 func (f *fakeEmitter) TurnEnd(string) {}
+
+func (f *fakeEmitter) Usage(model string, promptTokens, completionTokens int, _, _ *int) {
+	f.calls = append(f.calls, emitted{
+		method:           "usage",
+		model:            model,
+		promptTokens:     promptTokens,
+		completionTokens: completionTokens,
+	})
+}
 
 // TestRunEmitsAnswer proves Run sends the prompt to the client and emits the
 // streamed answer followed by the final message.
@@ -96,5 +109,41 @@ func TestRunEmitsAnswer(t *testing.T) {
 	}
 	if emitter.calls[1].method != "assistant_message" || emitter.calls[1].text != answer {
 		t.Errorf("second event = %+v, want assistant_message %q", emitter.calls[1], answer)
+	}
+}
+
+// TestRunEmitsUsage proves Run reports the model's usage after the assistant message.
+func TestRunEmitsUsage(t *testing.T) {
+	const (
+		model      = "ex-model"
+		wantPrompt = 12
+		wantOutput = 5
+	)
+	client := &fakeClient{
+		message: llm.Message{Role: "assistant", Content: "ex-answer"},
+		usage:   &llm.Usage{PromptTokens: wantPrompt, CompletionTokens: wantOutput},
+	}
+	emitter := &fakeEmitter{}
+	runner := &agent.Agent{
+		Client:       client,
+		Tools:        &tools.Registry{},
+		SystemPrompt: "ex-system",
+		MaxTurns:     1,
+		Out:          io.Discard,
+		Log:          io.Discard,
+		Events:       emitter,
+		Model:        model,
+	}
+
+	if err := runner.Run(context.Background(), []llm.Message{{Role: "user", Content: "ex-prompt"}}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(emitter.calls) != 3 {
+		t.Fatalf("emitted = %d, want 3", len(emitter.calls))
+	}
+	got := emitter.calls[2]
+	if got.method != "usage" || got.model != model || got.promptTokens != wantPrompt || got.completionTokens != wantOutput {
+		t.Errorf("third event = %+v, want usage %s prompt %d completion %d", got, model, wantPrompt, wantOutput)
 	}
 }

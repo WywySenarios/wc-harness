@@ -26,7 +26,7 @@ const (
 
 // StreamingClient is the model transport the agent needs.
 type StreamingClient interface {
-	Stream(ctx context.Context, messages []llm.Message, tools []llm.Tool, onText func(string)) (llm.Message, error)
+	Stream(ctx context.Context, messages []llm.Message, tools []llm.Tool, onText func(string)) (llm.Message, *llm.Usage, error)
 }
 
 // MaxTurnsError reports that the loop hit its turn limit without a final answer.
@@ -52,6 +52,8 @@ type Agent struct {
 	// correlated structured log line. Telemetry is optional.
 	Logger    *wclog.Logger
 	SessionID string
+	// Model is the model id recorded on usage events.
+	Model string
 }
 
 // emitter returns the configured emitter, defaulting to text output.
@@ -70,13 +72,16 @@ func (a *Agent) Run(ctx context.Context, history []llm.Message) error {
 	messages = append(messages, history...)
 
 	for turn := 0; turn < a.MaxTurns; turn++ {
-		message, err := a.Client.Stream(ctx, messages, a.Tools.Schemas(), func(text string) {
+		message, usage, err := a.Client.Stream(ctx, messages, a.Tools.Schemas(), func(text string) {
 			emit.AssistantDelta(text)
 		})
 		if err != nil {
 			return err
 		}
 		emit.AssistantMessage(message.Content)
+		if usage != nil {
+			emit.Usage(a.Model, usage.PromptTokens, usage.CompletionTokens, usage.CachedTokens, usage.ReasoningTokens)
+		}
 		messages = append(messages, message)
 
 		if len(message.ToolCalls) == 0 {

@@ -13,19 +13,23 @@ import (
 
 // wire shape of one JSONL event
 type jsonRecord struct {
-	Type       string `json:"type"`
-	SessionID  string `json:"session_id"`
-	Model      string `json:"model"`
-	Text       string `json:"text"`
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Args       string `json:"args"`
-	Exit       *int   `json:"exit"`
-	DurationMS int64  `json:"duration_ms"`
-	Output     string `json:"output"`
-	Truncated  bool   `json:"truncated"`
-	Message    string `json:"message"`
-	Reason     string `json:"reason"`
+	Type             string `json:"type"`
+	SessionID        string `json:"session_id"`
+	Model            string `json:"model"`
+	Text             string `json:"text"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Args             string `json:"args"`
+	Exit             *int   `json:"exit"`
+	DurationMS       int64  `json:"duration_ms"`
+	Output           string `json:"output"`
+	Truncated        bool   `json:"truncated"`
+	Message          string `json:"message"`
+	Reason           string `json:"reason"`
+	PromptTokens     int    `json:"prompt_tokens"`
+	CompletionTokens int    `json:"completion_tokens"`
+	CachedTokens     *int   `json:"cached_tokens"`
+	ReasoningTokens  *int   `json:"reasoning_tokens"`
 }
 
 func decodeRecord(t *testing.T, line string) jsonRecord {
@@ -168,6 +172,46 @@ func TestJSONLTurnEnd(t *testing.T) {
 	}
 	if record.Reason != reason {
 		t.Errorf("reason = %q, want %q", record.Reason, reason)
+	}
+}
+
+func TestJSONLUsage(t *testing.T) {
+	const (
+		model        = "ex-model"
+		promptTokens = 12
+		outputTokens = 5
+	)
+	cached := 2
+	reasoning := 1
+	var out bytes.Buffer
+	events.New("jsonl", &out, io.Discard).Usage(model, promptTokens, outputTokens, &cached, &reasoning)
+
+	record := decodeRecord(t, out.String())
+	if record.Type != "usage" {
+		t.Errorf("type = %q, want %q", record.Type, "usage")
+	}
+	if record.Model != model {
+		t.Errorf("model = %q, want %q", record.Model, model)
+	}
+	if record.PromptTokens != promptTokens {
+		t.Errorf("prompt_tokens = %d, want %d", record.PromptTokens, promptTokens)
+	}
+	if record.CompletionTokens != outputTokens {
+		t.Errorf("completion_tokens = %d, want %d", record.CompletionTokens, outputTokens)
+	}
+	if record.CachedTokens == nil || *record.CachedTokens != cached {
+		t.Errorf("cached_tokens = %v, want %d", record.CachedTokens, cached)
+	}
+	if record.ReasoningTokens == nil || *record.ReasoningTokens != reasoning {
+		t.Errorf("reasoning_tokens = %v, want %d", record.ReasoningTokens, reasoning)
+	}
+}
+
+func TestTextUsage(t *testing.T) {
+	var out, log bytes.Buffer
+	events.New("text", &out, &log).Usage("ex-model", 12, 5, nil, nil)
+	if out.Len() != 0 || log.Len() != 0 {
+		t.Errorf("usage wrote stdout=%q stderr=%q, want no output", out.String(), log.String())
 	}
 }
 

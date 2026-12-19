@@ -149,3 +149,14 @@ func (e *Emitter) Error(message string) {
 func (e *Emitter) TurnEnd(reason string) {
 	_, _ = e.appendEvent(Event{Type: "turn_end", Reason: reason})
 }
+
+func (e *Emitter) Usage(model string, promptTokens, completionTokens int, cachedTokens, reasoningTokens *int) {
+	_, _ = e.appendEvent(Event{
+		Type:             "usage",
+		Model:            model,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		CachedTokens:     cachedTokens,
+		ReasoningTokens:  reasoningTokens,
+	})
+}

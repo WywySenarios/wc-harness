@@ -494,6 +494,12 @@ type Event struct {
 	Message string
 	Reason  string
 	Agent   string
+
+	Model            string
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     *int
+	ReasoningTokens  *int
 }
 
 // AppendEvent atomically inserts the base event row and its typed child.
@@ -538,6 +544,12 @@ func (s *Store) AppendEvent(ctx context.Context, sessionID string, seq int, even
 			`INSERT INTO event_turn_end (event_id, event_type, reason, agent)
 			 VALUES ($1, 'turn_end', $2, NULLIF($3, ''))`,
 			id, event.Reason, event.Agent)
+	case "usage":
+		_, err = tx.Exec(ctx,
+			`INSERT INTO event_usage
+			     (event_id, event_type, model, prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens)
+			 VALUES ($1, 'usage', NULLIF($2, ''), $3, $4, $5, $6)`,
+			id, event.Model, event.PromptTokens, event.CompletionTokens, event.CachedTokens, event.ReasoningTokens)
 	}
 	if err != nil {
 		return 0, fmt.Errorf("append event %s: %w", event.Type, err)

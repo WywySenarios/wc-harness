@@ -30,6 +30,9 @@ type Emitter interface {
 	Error(message string)
 	// TurnEnd reports why the current harness invocation stopped.
 	TurnEnd(reason string)
+	// Usage reports the token accounting of one model call.
+	// CachedTokens and ReasoningTokens are nil when the upstream did not report them.
+	Usage(model string, promptTokens, completionTokens int, cachedTokens, reasoningTokens *int)
 }
 
 // New returns a text emitter for "jsonl" and a human emitter otherwise.
@@ -97,20 +100,30 @@ func (e *multiEmitter) TurnEnd(reason string) {
 	}
 }
 
+func (e *multiEmitter) Usage(model string, promptTokens, completionTokens int, cachedTokens, reasoningTokens *int) {
+	for _, emitter := range e.emitters {
+		emitter.Usage(model, promptTokens, completionTokens, cachedTokens, reasoningTokens)
+	}
+}
+
 type Record struct {
-	Type       string `json:"type"`
-	SessionID  string `json:"session_id,omitempty"`
-	Model      string `json:"model,omitempty"`
-	Text       string `json:"text,omitempty"`
-	ID         string `json:"id,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Args       string `json:"args,omitempty"`
-	Exit       *int   `json:"exit,omitempty"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
-	Output     string `json:"output,omitempty"`
-	Truncated  bool   `json:"truncated,omitempty"`
-	Message    string `json:"message,omitempty"`
-	Reason     string `json:"reason,omitempty"`
+	Type             string `json:"type"`
+	SessionID        string `json:"session_id,omitempty"`
+	Model            string `json:"model,omitempty"`
+	Text             string `json:"text,omitempty"`
+	ID               string `json:"id,omitempty"`
+	Name             string `json:"name,omitempty"`
+	Args             string `json:"args,omitempty"`
+	Exit             *int   `json:"exit,omitempty"`
+	DurationMS       int64  `json:"duration_ms,omitempty"`
+	Output           string `json:"output,omitempty"`
+	Truncated        bool   `json:"truncated,omitempty"`
+	Message          string `json:"message,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
+	CachedTokens     *int   `json:"cached_tokens,omitempty"`
+	ReasoningTokens  *int   `json:"reasoning_tokens,omitempty"`
 }
 
 type jsonEmitter struct {
@@ -168,6 +181,17 @@ func (e *jsonEmitter) TurnEnd(reason string) {
 	e.emit(Record{Type: "turn_end", Reason: reason})
 }
 
+func (e *jsonEmitter) Usage(model string, promptTokens, completionTokens int, cachedTokens, reasoningTokens *int) {
+	e.emit(Record{
+		Type:             "usage",
+		Model:            model,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		CachedTokens:     cachedTokens,
+		ReasoningTokens:  reasoningTokens,
+	})
+}
+
 type textEmitter struct {
 	out io.Writer
 	log io.Writer
@@ -203,6 +227,8 @@ func (e *textEmitter) Error(message string) {
 }
 
 func (e *textEmitter) TurnEnd(string) {}
+
+func (e *textEmitter) Usage(string, int, int, *int, *int) {}
 
 // clip cuts s to at most limit bytes without splitting a UTF-8 rune.
 func clip(s string, limit int) string {

@@ -51,6 +51,15 @@ type FunctionDef struct {
 	Parameters  json.RawMessage `json:"parameters"`
 }
 
+// Usage is the token accounting the upstream reported for one model call.
+// A nil *Usage means the upstream did not report usage.
+type Usage struct {
+	PromptTokens     int
+	CompletionTokens int
+	CachedTokens     *int
+	ReasoningTokens  *int
+}
+
 // Client talks to one upstream endpoint.
 type Client struct {
 	BaseURL         string
@@ -74,11 +83,54 @@ func (e *APIError) Error() string {
 }
 
 type request struct {
-	Model           string    `json:"model"`
-	Messages        []Message `json:"messages"`
-	Tools           []Tool    `json:"tools,omitempty"`
-	Stream          bool      `json:"stream"`
-	ReasoningEffort string    `json:"reasoning_effort,omitempty"`
+	Model           string        `json:"model"`
+	Messages        []Message     `json:"messages"`
+	Tools           []Tool        `json:"tools,omitempty"`
+	Stream          bool          `json:"stream"`
+	StreamOptions   streamOptions `json:"stream_options"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+}
+
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
+type chunkUsage struct {
+	PromptTokens        int `json:"prompt_tokens"`
+	CompletionTokens    int `json:"completion_tokens"`
+	PromptTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details"`
+}
+
+// maxTokenCount is the largest value event_usage can store in an INTEGER column.
+const maxTokenCount = 1<<31 - 1
+
+func validTokenCount(n int) bool {
+	return n >= 0 && n <= maxTokenCount
+}
+
+// parseUsage converts the wire usage into Usage, rejecting malformed counts.
+func parseUsage(raw *chunkUsage) *Usage {
+	if raw == nil || !validTokenCount(raw.PromptTokens) || !validTokenCount(raw.CompletionTokens) {
+		return nil
+	}
+	usage := &Usage{
+		PromptTokens:     raw.PromptTokens,
+		CompletionTokens: raw.CompletionTokens,
+	}
+	if raw.PromptTokensDetails != nil && validTokenCount(raw.PromptTokensDetails.CachedTokens) {
+		cached := raw.PromptTokensDetails.CachedTokens
+		usage.CachedTokens = &cached
+	}
+	if raw.CompletionTokensDetails != nil && validTokenCount(raw.CompletionTokensDetails.ReasoningTokens) {
+		reasoning := raw.CompletionTokensDetails.ReasoningTokens
+		usage.ReasoningTokens = &reasoning
+	}
+	return usage
 }
 
 type chunk struct {
@@ -97,6 +149,7 @@ type chunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage *chunkUsage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -104,22 +157,24 @@ type chunk struct {
 }
 
 // Stream sends the conversation and streams assistant text to onText as it arrives.
-// It returns the complete assistant message, including any tool calls requested by the model.
-func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, onText func(string)) (Message, error) {
+// It returns the complete assistant message, including any tool calls requested by the model,
+// and the usage reported by the upstream, or nil when none was reported.
+func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, onText func(string)) (Message, *Usage, error) {
 	body, err := json.Marshal(request{
 		Model:           c.Model,
 		Messages:        messages,
 		Tools:           tools,
 		Stream:          true,
+		StreamOptions:   streamOptions{IncludeUsage: true},
 		ReasoningEffort: c.ReasoningEffort,
 	})
 	if err != nil {
-		return Message{}, fmt.Errorf("encode request: %w", err)
+		return Message{}, nil, fmt.Errorf("encode request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return Message{}, fmt.Errorf("build request: %w", err)
+		return Message{}, nil, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -131,7 +186,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, o
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return Message{}, fmt.Errorf("call upstream: %w", err)
+		return Message{}, nil, fmt.Errorf("call upstream: %w", err)
 	}
 	// Best effort: the body is closed after it has been read.
 	defer func() { _ = resp.Body.Close() }()
@@ -139,13 +194,14 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, o
 	if resp.StatusCode != http.StatusOK {
 		snippet, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		if readErr != nil {
-			return Message{}, fmt.Errorf("read upstream error body: %w", readErr)
+			return Message{}, nil, fmt.Errorf("read upstream error body: %w", readErr)
 		}
-		return Message{}, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(snippet))}
+		return Message{}, nil, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(snippet))}
 	}
 
 	assistant := Message{Role: "assistant"}
 	calls := make(map[int]*ToolCall)
+	var usage *Usage
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
@@ -166,10 +222,13 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, o
 
 		var event chunk
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			return Message{}, fmt.Errorf("decode stream event: %w", err)
+			return Message{}, nil, fmt.Errorf("decode stream event: %w", err)
 		}
 		if event.Error != nil {
-			return Message{}, &APIError{Message: event.Error.Message}
+			return Message{}, nil, &APIError{Message: event.Error.Message}
+		}
+		if parsed := parseUsage(event.Usage); parsed != nil {
+			usage = parsed
 		}
 
 		for _, choice := range event.Choices {
@@ -195,7 +254,7 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, o
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return Message{}, fmt.Errorf("read stream: %w", err)
+		return Message{}, nil, fmt.Errorf("read stream: %w", err)
 	}
 
 	assistant.Content = text.String()
@@ -212,5 +271,5 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []Tool, o
 		assistant.ToolCalls = append(assistant.ToolCalls, *call)
 	}
 
-	return assistant, nil
+	return assistant, usage, nil
 }
