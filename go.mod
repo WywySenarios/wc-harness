@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/Oudwins/zog v0.24.0
-	github.com/WywySenarios/wc-fuse-client v0.0.0-20261126205701-ae3b3a97a027
+	github.com/WywySenarios/wc-fuse-client v0.0.0-20261219040200-16d9029ae812
 	github.com/WywySenarios/wc-log v0.0.0-20261213223252-58c7a39b51c7
 	github.com/jackc/pgx/v5 v5.8.0
 	go.opentelemetry.io/otel v1.40.0
@@ -13,7 +13,7 @@ require (
 )
 
 require (
-	github.com/WywySenarios/wc-fuse v0.0.0-20261019005228-668301ae41c0 // indirect
+	github.com/WywySenarios/wc-fuse v0.0.0-20261219040202-430dc1c36d12 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect

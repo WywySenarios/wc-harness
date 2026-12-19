@@ -479,7 +479,7 @@ func runSession(ctx context.Context, cancel context.CancelFunc, session string, 
 			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("project %q has no configured root", projectName))
 		}
 		fuse := client.New(o.fuseSocket, o.logger)
-		mountPoint, err := fuse.Mount(session, projectRoot)
+		mountPoint, err := fuse.Mount(session, projectRoot, agentName)
 		if err != nil {
 			return fail(emitter, o.store, session, o.workerID, "failed", 1, fmt.Errorf("mount workspace: %w", err))
 		}
